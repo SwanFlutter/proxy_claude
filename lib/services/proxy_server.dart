@@ -129,11 +129,13 @@ class ProxyServer {
         'version': '1.0.0',
         'endpoints': ['/health', '/v1/models', '/v1/chat/completions'],
         'models': registry.count,
+        'retired': registry.retiredCount,
       });
 
   Future<Response> _health(Request req) async => _jsonResponse(200, {
         'status': 'ok',
         'models': registry.count,
+        'retired': registry.retiredCount,
         'time': DateTime.now().toIso8601String(),
       });
 
@@ -197,6 +199,9 @@ class ProxyServer {
           .where((m) => m.visibleInFreeView || customIds.contains(m.providerId))
           .toList();
     }
+    // Strongest tier first, then newer / stronger before older / weaker: a
+    // client that simply takes the first entry gets the newest strong model.
+    models = [...models]..sort(ModelCapability.compareForListing);
 
     return _jsonResponse(200, {
       'object': 'list',
@@ -220,6 +225,8 @@ class ProxyServer {
               'free': m.isFree,
               'context_length': m.contextLength,
               'auto_tier': ModelCapability.tier(m).label,
+              if (m.created != null) 'created': m.created,
+              'cooling_down': registry.isCoolingDown(m.key),
             },
           }
       ],

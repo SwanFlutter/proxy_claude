@@ -7,6 +7,7 @@ import '../models/provider_config.dart';
 import '../models/settings.dart';
 import '../services/chat_proxy_core.dart';
 import '../services/claude_code_config.dart';
+import '../services/health_service.dart';
 import '../services/log_service.dart';
 import '../services/model_registry.dart';
 import '../services/proxy_server.dart';
@@ -40,6 +41,7 @@ final chatCoreProvider = Provider<ChatProxyCore>((ref) {
     enabledProviders: () => svc.enabledProviders,
     defaultModel: () => svc.appSettings.defaultModel,
     smartTaskRouting: () => svc.appSettings.smartTaskRouting,
+    autoRetire: () => svc.appSettings.autoRetireBroken,
   );
 });
 
@@ -404,6 +406,11 @@ class SyncController extends Notifier<SyncState> {
       for (final e in report.entries.where((e) => !e.ok)) {
         logs.error(LogCategory.sync, '${e.providerName}: ${e.error}');
       }
+      // Newly discovered models are verified right away (and everything
+      // else once a day): a model that does not work for free is retired.
+      if (ref.read(settingsNotifierProvider).autoRetireBroken) {
+        unawaited(ref.read(healthControllerProvider.notifier).probeDue());
+      }
     } catch (e) {
       state = SyncState(
         syncing: false,
@@ -419,6 +426,126 @@ class SyncController extends Notifier<SyncState> {
 
 final syncControllerProvider =
     NotifierProvider<SyncController, SyncState>(SyncController.new);
+
+// ── Model health (probe + retire) ───────────────────────────────────────────
+
+class HealthState {
+  final bool running;
+  final String? currentProvider;
+  final DateTime? lastRunAt;
+  final String? lastSummary;
+  final List<ProbeResult> lastResults;
+
+  const HealthState({
+    this.running = false,
+    this.currentProvider,
+    this.lastRunAt,
+    this.lastSummary,
+    this.lastResults = const [],
+  });
+
+  const HealthState.initial() : this();
+
+  HealthState copyWith({
+    bool? running,
+    String? currentProvider,
+    DateTime? lastRunAt,
+    String? lastSummary,
+    List<ProbeResult>? lastResults,
+  }) =>
+      HealthState(
+        running: running ?? this.running,
+        currentProvider: currentProvider ?? this.currentProvider,
+        lastRunAt: lastRunAt ?? this.lastRunAt,
+        lastSummary: lastSummary ?? this.lastSummary,
+        lastResults: lastResults ?? this.lastResults,
+      );
+}
+
+/// Sends the tiny health probe and retires models that no longer work for
+/// free. Runs automatically after every model sync (new models instantly, the
+/// rest once a day) and on demand from the Models page.
+class HealthController extends Notifier<HealthState> {
+  @override
+  HealthState build() => const HealthState.initial();
+
+  ModelHealthService _service() => ModelHealthService(
+        registry: ref.read(registryProvider),
+        upstream: ref.read(upstreamClientProvider),
+        logs: ref.read(logServiceProvider),
+      );
+
+  List<ProviderConfig> get _probeable => ref
+      .read(providersProvider)
+      .where((p) => p.enabled && !p.needsApiKey)
+      .toList();
+
+  /// Probes every enabled provider's models that are due (never probed, or
+  /// last probe older than a day).
+  Future<void> probeDue() async {
+    if (state.running) return;
+    final providers = _probeable;
+    final registry = ref.read(registryProvider);
+    final dueByProvider = {
+      for (final p in providers)
+        p: ModelHealthService.due(registry.forProvider(p.id)),
+    }..removeWhere((_, due) => due.isEmpty);
+    if (dueByProvider.isEmpty) return;
+    await _run(dueByProvider);
+  }
+
+  /// Probes **all** models of one provider, ignoring the 24h schedule.
+  Future<void> probeProvider(String providerId) async {
+    if (state.running) return;
+    final p = _probeable.where((p) => p.id == providerId).firstOrNull;
+    if (p == null) return;
+    final models = ref.read(registryProvider).forProvider(p.id);
+    if (models.isEmpty) return;
+    await _run({p: models});
+  }
+
+  /// Probes everything, ignoring the schedule (Models page button).
+  Future<void> probeAll() async {
+    if (state.running) return;
+    final registry = ref.read(registryProvider);
+    final dueByProvider = {
+      for (final p in _probeable) p: registry.forProvider(p.id),
+    }..removeWhere((_, models) => models.isEmpty);
+    if (dueByProvider.isEmpty) return;
+    await _run(dueByProvider);
+  }
+
+  Future<void> _run(Map<ProviderConfig, List<ModelInfo>> targets) async {
+    final svc = _service();
+    final results = <ProbeResult>[];
+    state = state.copyWith(running: true, currentProvider: targets.keys.first.name);
+    try {
+      for (final e in targets.entries) {
+        state = state.copyWith(currentProvider: e.key.name);
+        results.addAll(await svc.probeProvider(e.key, models: e.value));
+      }
+    } catch (e) {
+      ref.read(logServiceProvider).error(LogCategory.provider, 'Health probe aborted: $e');
+    } finally {
+      state = HealthState(
+        lastRunAt: DateTime.now(),
+        lastResults: results,
+        lastSummary: probeSummary(results),
+      );
+    }
+  }
+
+  void restore(String providerId, String modelId) =>
+      ref.read(registryProvider).restore(providerId, modelId);
+
+  void restoreAll() {
+    ref.read(registryProvider).restoreAll();
+    unawaited(ref.read(syncControllerProvider.notifier).syncNow());
+  }
+}
+
+final healthControllerProvider =
+    NotifierProvider<HealthController, HealthState>(HealthController.new);
 
 // ── Model stream ─────────────────────────────────────────────────────────────
 

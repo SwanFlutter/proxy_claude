@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+
 import '../../models/log_entry.dart';
 
 /// Small colored status dot.
@@ -11,10 +12,10 @@ class StatusDot extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-      );
+    width: size,
+    height: size,
+    decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+  );
 }
 
 /// Card with a compact section header.
@@ -38,17 +39,21 @@ class SectionCard extends StatelessWidget {
     return Card(
       margin: EdgeInsets.zero,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 10, 14, 14),
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
               children: [
-                Icon(icon, size: 16, color: theme.colorScheme.primary),
-                const SizedBox(width: 8),
-                Text(title,
-                    style: theme.textTheme.titleSmall
-                        ?.copyWith(fontWeight: FontWeight.w600)),
+                Icon(icon, size: 14, color: theme.colorScheme.primary),
+                const SizedBox(width: 6),
+                Text(
+                  title,
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
                 const Spacer(),
                 ?trailing,
               ],
@@ -78,22 +83,26 @@ class FreeBadge extends StatelessWidget {
       child: const Text(
         'FREE',
         style: TextStyle(
-            fontSize: 10, fontWeight: FontWeight.w700, color: Colors.green),
+          fontSize: 10,
+          fontWeight: FontWeight.w700,
+          color: Colors.green,
+        ),
       ),
     );
   }
 }
 
-void showSnack(BuildContext context, String message,
-    {bool error = false}) {
-  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-    content: Text(message),
-    behavior: SnackBarBehavior.floating,
-    width: 420,
-    backgroundColor: error
-        ? Theme.of(context).colorScheme.errorContainer
-        : null,
-  ));
+void showSnack(BuildContext context, String message, {bool error = false}) {
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(message),
+      behavior: SnackBarBehavior.floating,
+      width: 420,
+      backgroundColor: error
+          ? Theme.of(context).colorScheme.errorContainer
+          : null,
+    ),
+  );
 }
 
 void copyToClipboard(BuildContext context, String text, String label) {
@@ -102,8 +111,8 @@ void copyToClipboard(BuildContext context, String text, String label) {
 }
 
 Color logColor(BuildContext context, LogLevel level) => switch (level) {
-      LogLevel.debug => Theme.of(context).colorScheme.outline,
-      LogLevel.info => Colors.green,
-      LogLevel.warn => Colors.orange,
-      LogLevel.error => Theme.of(context).colorScheme.error,
-    };
+  LogLevel.debug => Theme.of(context).colorScheme.outline,
+  LogLevel.info => Colors.green,
+  LogLevel.warn => Colors.orange,
+  LogLevel.error => Theme.of(context).colorScheme.error,
+};

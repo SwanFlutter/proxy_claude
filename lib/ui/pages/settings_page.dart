@@ -22,6 +22,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   late TextEditingController _tokenCtrl;
   late TextEditingController _hostnameCtrl;
   late TextEditingController _cloudflaredPathCtrl;
+  late TextEditingController _localKeyCtrl;
   bool _obscureToken = true;
   bool _obscureKey = true;
   bool _checkingVersion = false;
@@ -38,6 +39,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
     _hostnameCtrl = TextEditingController(text: s.publicHostname);
     _cloudflaredPathCtrl = TextEditingController(text: s.cloudflaredPath);
+    _localKeyCtrl =
+        TextEditingController(text: ref.read(settingsServiceProvider).localApiKey);
   }
 
   @override
@@ -48,6 +51,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _tokenCtrl.dispose();
     _hostnameCtrl.dispose();
     _cloudflaredPathCtrl.dispose();
+    _localKeyCtrl.dispose();
     super.dispose();
   }
 
@@ -100,12 +104,56 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     showSnack(context, 'Tunnel settings saved.');
   }
 
+  /// Applies the API key the user typed (any string ≥ 8 chars). Claude Code's
+  /// settings.json follows when "keep in sync" is on.
+  Future<void> _applyLocalKey() async {
+    final key = _localKeyCtrl.text.trim();
+    if (key.length < 8) {
+      showSnack(context, 'API key must be at least 8 characters.', error: true);
+      return;
+    }
+    final svc = ref.read(settingsServiceProvider);
+    await svc.setLocalApiKey(key);
+    if (!mounted) return;
+    setState(() {});
+    showSnack(context, 'Proxy API key updated.');
+    if (ref.read(settingsNotifierProvider).claudeCodeKeepInSync) {
+      await ref.read(claudeCodeControllerProvider.notifier)
+          .apply(reason: 'proxy key changed');
+    }
+  }
+
+  Future<void> _regenerateLocalKey() async {
+    final svc = ref.read(settingsServiceProvider);
+    await svc.regenerateLocalKey();
+    if (!context.mounted) return;
+    _localKeyCtrl.text = svc.localApiKey;
+    setState(() {});
+    showSnack(context, 'New API key generated.');
+    if (ref.read(settingsNotifierProvider).claudeCodeKeepInSync) {
+      await ref.read(claudeCodeControllerProvider.notifier)
+          .apply(reason: 'proxy key regenerated');
+    }
+  }
+
+  void _setInterval(int minutes) {
+    _intervalCtrl.text = '$minutes';
+    final s = ref.read(settingsNotifierProvider);
+    ref.read(settingsNotifierProvider.notifier)
+        .update(s.copyWith(syncIntervalMinutes: minutes));
+    ref.read(syncControllerProvider.notifier).startAuto();
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = ref.watch(settingsNotifierProvider);
     final svc = ref.watch(settingsServiceProvider);
     final models = ref.watch(modelsStreamProvider).value ?? const [];
     final tunnel = ref.watch(tunnelControllerProvider);
+    final health = ref.watch(healthControllerProvider);
+    final registry = ref.watch(registryProvider);
+    final theme = Theme.of(context);
+    final outline = theme.colorScheme.outline;
 
     // Build the default-model dropdown items defensively: dedupe by id and
     // make sure the currently-selected default is always present exactly once.
@@ -183,6 +231,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Start proxy automatically on launch'),
+                subtitle: Text(
+                  'The backend (http://127.0.0.1:${s.port}/v1) is up the moment '
+                  'the window opens, and keeps running in the tray.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: outline),
+                ),
                 value: s.startProxyOnLaunch,
                 onChanged: (v) => setState(
                   () => ref
@@ -194,15 +247,37 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       ),
                 ),
               ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Connect the tunnel automatically on launch'),
+                subtitle: Text(
+                  'Opens the https://… trycloudflare link (SSL) together with the '
+                  'proxy. Claude Code is pointed at it when "Keep settings.json in '
+                  'sync" is on.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: outline),
+                ),
+                value: s.startTunnelOnLaunch,
+                onChanged: (v) => setState(
+                  () => ref
+                      .read(settingsNotifierProvider.notifier)
+                      .update(
+                        ref
+                            .read(settingsNotifierProvider)
+                            .copyWith(startTunnelOnLaunch: v),
+                      ),
+                ),
+              ),
               Row(
                 children: [
                   Expanded(
                     child: TextField(
-                      readOnly: true,
+                      controller: _localKeyCtrl,
                       obscureText: _obscureKey,
-                      controller: TextEditingController(text: svc.localApiKey),
                       decoration: const InputDecoration(
-                        labelText: 'Local proxy API key (secure storage)',
+                        labelText: 'Proxy API key (your own, or generated)',
+                        helperText:
+                            'Clients send it as Authorization=[redacted] or X-API-Key.',
+                        helperMaxLines: 2,
                         border: OutlineInputBorder(),
                       ),
                     ),
@@ -224,12 +299,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   IconButton(
                     tooltip: 'Regenerate',
                     icon: const Icon(Icons.refresh, size: 18),
-                    onPressed: () async {
-                      await svc.regenerateLocalKey();
-                      if (!context.mounted) return;
-                      setState(() {});
-                      showSnack(context, 'New API key generated.');
-                    },
+                    onPressed: _regenerateLocalKey,
+                  ),
+                  FilledButton.tonal(
+                    onPressed: _applyLocalKey,
+                    child: const Text('Use this key'),
                   ),
                 ],
               ),
@@ -255,8 +329,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Re-fetch model lists periodically'),
-                subtitle: const Text(
-                  'New free models are added and deleted models are removed automatically.',
+                subtitle: Text(
+                  'New free models are added and deleted models are removed automatically. '
+                  'Currently: ${SyncInterval.describe(s.syncIntervalMinutes)}.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: outline),
                 ),
                 value: s.autoSync,
                 onChanged: (v) => setState(
@@ -274,6 +350,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   Expanded(
                     child: TextField(
                       controller: _intervalCtrl,
+                      keyboardType: TextInputType.number,
                       decoration: const InputDecoration(
                         labelText: 'Interval (minutes)',
                         border: OutlineInputBorder(),
@@ -282,8 +359,29 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ),
                   const SizedBox(width: 12),
                   Expanded(
+                    child: DropdownButtonFormField<int>(
+                      initialValue: SyncInterval.presets
+                              .any((p) => p.minutes == s.syncIntervalMinutes)
+                          ? s.syncIntervalMinutes
+                          : null,
+                      decoration: const InputDecoration(
+                        labelText: 'Preset',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: [
+                        for (final p in SyncInterval.presets)
+                          DropdownMenuItem(value: p.minutes, child: Text(p.label)),
+                      ],
+                      onChanged: (v) {
+                        if (v != null) _setInterval(v);
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
                     child: TextField(
                       controller: _timeoutCtrl,
+                      keyboardType: TextInputType.number,
                       decoration: const InputDecoration(
                         labelText: 'Upstream timeout (seconds)',
                         border: OutlineInputBorder(),
@@ -305,6 +403,77 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ),
         const SizedBox(height: 12),
 
+        // ── Model health: retire what no longer works for free ───────────────
+        SectionCard(
+          icon: Icons.health_and_safety_outlined,
+          title: 'Model Health',
+          trailing: health.running
+              ? Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      'probing ${health.currentProvider ?? ''}…',
+                      style: theme.textTheme.labelSmall?.copyWith(color: outline),
+                    ),
+                  ],
+                )
+              : null,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Retire models that stop working for free'),
+                subtitle: Text(
+                  'After every sync each new model gets a one-token test request (and '
+                  'the rest once a day). "Payment required", "no longer free" or '
+                  '"discontinued" → the model is removed from routing and '
+                  '/v1/models until it is restored or works again a day later. '
+                  'Rate limits and timeouts only pause a model for 10 minutes.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: outline),
+                ),
+                value: s.autoRetireBroken,
+                onChanged: (v) => setState(
+                  () => ref
+                      .read(settingsNotifierProvider.notifier)
+                      .update(
+                        ref
+                            .read(settingsNotifierProvider)
+                            .copyWith(autoRetireBroken: v),
+                      ),
+                ),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      health.lastSummary == null
+                          ? 'Not probed yet — runs after the next sync.'
+                          : 'Last probe: ${health.lastSummary}'
+                              '${registry.retiredCount > 0 ? ' · ${registry.retiredCount} retired (Models page)' : ''}',
+                      style: theme.textTheme.bodySmall?.copyWith(color: outline),
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: health.running || !s.autoRetireBroken
+                        ? null
+                        : () => ref.read(healthControllerProvider.notifier).probeAll(),
+                    icon: const Icon(Icons.network_check, size: 16),
+                    label: const Text('Probe all models now'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
         // ── Model routing / auto model ──────────────────────────────────────
         SectionCard(
           icon: Icons.auto_awesome,
@@ -317,9 +486,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 title: const Text('Serve the virtual "auto" model'),
                 subtitle: Text(
                   'One model id (${AutoModel.canonical}) backed by every model of every '
-                  'connected provider — nothing to pick in the client. '
-                  '${models.length} model(s) currently in the pool.',
-                  style: Theme.of(context).textTheme.bodySmall,
+                  'connected provider — nothing to pick in the client. Ranked newest + '
+                  'strongest first. ${models.length} model(s) currently in the pool.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: outline),
                 ),
                 value: s.exposeAutoModel,
                 onChanged: (v) => setState(
@@ -339,8 +508,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   s.smartTaskRouting
                       ? 'auto reads the request: trivial/simple prompts start on a light model, '
                             'complex work starts on the strongest one. Failover always escalates.'
-                      : 'auto always starts at the strongest tier.',
-                  style: Theme.of(context).textTheme.bodySmall,
+                      : 'Off — auto always offers the newest and strongest models first and only '
+                            'walks down to weaker ones when they fail.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: outline),
                 ),
                 value: s.smartTaskRouting,
                 onChanged: (v) => setState(
@@ -519,8 +689,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       await ref
                           .read(tunnelControllerProvider.notifier)
                           .downloadBinary();
-                      if (context.mounted)
+                      if (context.mounted) {
                         showSnack(context, 'cloudflared download finished.');
+                      }
                     },
                     icon: const Icon(Icons.download, size: 16),
                     label: const Text('Download cloudflared'),

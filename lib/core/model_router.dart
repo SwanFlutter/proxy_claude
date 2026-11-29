@@ -6,9 +6,10 @@ import '../models/model_info.dart';
 /// every connected provider, so clients (Claude Code, OpenAI SDKs, …) never have
 /// to pick a real upstream model:
 ///
-///   * `auto`            → smart routing: the request is classified, the
-///                         best-matching capability tier runs first and the
-///                         chain escalates / degrades on failure.
+///   * `auto`            → newest + strongest models first, walking down to
+///                         weaker ones only on failure (default). With
+///                         *Smart task routing* switched on, trivial prompts
+///                         start on a light model instead.
 ///   * `auto:strong`     → always start at the strongest tier.
 ///   * `auto:fast`       → always start at the lightest / cheapest tier.
 ///   * `<provider>/auto` → same, restricted to one provider.
@@ -136,9 +137,12 @@ class ModelCapability {
   /// Estimated capability score (roughly −10 … 60).
   ///
   /// Signals: parameter size, family version (gpt-6 > gpt-4), flagship vs. small
-  /// name tokens, advertised context window. Deliberately approximate — it only
-  /// decides the *starting order*; failover repairs the mistakes.
-  static double score(ModelInfo m) {
+  /// name tokens, advertised context window, and **how new the model is**
+  /// (provider release date, else when it first showed up here) so that among
+  /// equally strong models the newer generation is offered first. Deliberately
+  /// approximate — it only decides the *starting order*; failover repairs the
+  /// mistakes.
+  static double score(ModelInfo m, {DateTime? now}) {
     final hay = haystack(m);
     final tokens =
         RegExp(r'[a-z0-9.]+').allMatches(hay).map((e) => e[0]!).toSet();
@@ -193,7 +197,42 @@ class ModelCapability {
       }
     }
 
-    return s;
+    return s + recency(m, now: now);
+  }
+
+  /// "Newness" bonus (0 … 6). A provider release date ([ModelInfo.created])
+  /// is the strong signal: ≤ 30 days old → +6, decaying to 0 after a year.
+  /// Without one, a model that entered the cache within the last two weeks
+  /// gets a small +2 — enough to put a freshly discovered model ahead of an
+  /// equally strong old-timer, never enough to jump a tier.
+  static double recency(ModelInfo m, {DateTime? now}) {
+    final n = now ?? DateTime.now();
+    final created = m.created;
+    if (created != null && created > 0) {
+      final released = DateTime.fromMillisecondsSinceEpoch(created * 1000);
+      final ageDays = n.difference(released).inDays;
+      if (ageDays < 0) return 6;
+      if (ageDays <= 30) return 6;
+      if (ageDays <= 90) return 4;
+      if (ageDays <= 180) return 2;
+      if (ageDays <= 365) return 1;
+      return 0;
+    }
+    final sinceFirst = n.difference(m.firstSeen).inDays;
+    return sinceFirst <= 14 ? 2 : 0;
+  }
+
+  /// Display order for `/v1/models` and the Models page: strongest tier first,
+  /// free before paid, then newer / stronger before older / weaker, then id.
+  /// A client that simply picks the first entry gets the newest strong model.
+  static int compareForListing(ModelInfo a, ModelInfo b, {DateTime? now}) {
+    final t = tier(b).rank.compareTo(tier(a).rank);
+    if (t != 0) return t;
+    final c = cost(a).order.compareTo(cost(b).order);
+    if (c != 0) return c;
+    final p = priority(b, now: now).compareTo(priority(a, now: now));
+    if (p != 0) return p;
+    return a.id.compareTo(b.id);
   }
 
   /// True for `…-flash`, `…-lite`, `mini…`, `haiku`, `lightning` … i.e. the
@@ -231,14 +270,15 @@ class ModelCapability {
   }
 
   /// Ordering weight inside a tier: free first, then "usable, no pricing
-  /// metadata" (private gateways, manual models), paid last.
-  static double priority(ModelInfo m) {
+  /// metadata" (private gateways, manual models), paid last — on top of the
+  /// capability + recency score.
+  static double priority(ModelInfo m, {DateTime? now}) {
     final boost = switch (cost(m)) {
       ModelCost.free => 6.0,
       ModelCost.unknown => 3.0,
       ModelCost.paid => 0.0,
     };
-    return score(m) + boost;
+    return score(m, now: now) + boost;
   }
 }
 

@@ -1,9 +1,13 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:proxy_claude/models/model_info.dart';
 import 'package:proxy_claude/models/settings.dart';
+import 'package:proxy_claude/services/log_service.dart';
+import 'package:proxy_claude/services/model_registry.dart';
 import 'package:proxy_claude/services/settings_service.dart';
 import 'package:proxy_claude/services/tunnel_manager.dart';
 import 'package:proxy_claude/state/controllers.dart';
@@ -49,6 +53,8 @@ Widget makeApp({
   return ProviderScope(
     overrides: [
       settingsServiceProvider.overrideWithValue(SettingsService()),
+      registryProvider.overrideWithValue(
+          ModelRegistry(LogService(), cacheDir: Directory.systemTemp.path)),
       settingsNotifierProvider.overrideWith(() => StubSettingsNotifier()),
       proxyControllerProvider.overrideWith(() => StubProxyNotifier(proxy)),
       tunnelControllerProvider.overrideWith(() => StubTunnelNotifier(tunnel)),
@@ -105,6 +111,9 @@ void main() {
     expect(find.text('2/2 providers OK · 42 models (+3/−1)'), findsOneWidget);
     // The public URL is shown on both the tunnel status card and endpoints card.
     expect(find.text('https://my-tunnel.trycloudflare.com'), findsWidgets);
+    // Cloudflare terminates TLS: the public link is always SSL.
+    expect(find.textContaining('SSL (https) · via Cloudflare Tunnel'),
+        findsOneWidget);
   });
 
   testWidgets('dashboard surfaces proxy errors', (tester) async {

@@ -75,6 +75,15 @@ class TunnelManager {
   static final RegExp _quickUrl =
       RegExp(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com');
 
+  /// Always an `https://` URL. Cloudflare terminates TLS at its edge, so the
+  /// public link is SSL-encrypted even though the local proxy is plain HTTP.
+  static String normalizePublicUrl(String raw) {
+    var u = raw.trim().replaceAll(RegExp(r'/+$'), '');
+    if (u.isEmpty) return u;
+    if (!RegExp(r'^[a-z][a-z0-9+.-]*://').hasMatch(u)) u = 'https://$u';
+    return u.replaceFirst(RegExp(r'^http://', caseSensitive: false), 'https://');
+  }
+
   Process? _proc;
   bool _userStopped = false;
   final StreamController<TunnelRuntime> _states =
@@ -192,7 +201,7 @@ class TunnelManager {
 
     final hostnameUrl = (publicHostname ?? '').trim().isEmpty
         ? null
-        : 'https://${publicHostname!.trim()}';
+        : normalizePublicUrl(publicHostname!);
     _set(TunnelRuntime(
       status: TunnelStatus.starting,
       mode: mode,
@@ -253,7 +262,7 @@ class TunnelManager {
 
     final m = _quickUrl.firstMatch(trimmed);
     if (m != null) {
-      _runtime = _runtime.copyWith(publicUrl: m.group(0));
+      _runtime = _runtime.copyWith(publicUrl: normalizePublicUrl(m.group(0)!));
       _states.add(_runtime);
     }
     if (trimmed.contains('Registered tunnel connection')) {

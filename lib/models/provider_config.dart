@@ -13,6 +13,27 @@ enum ProviderPreset {
   cerebras,
   xai,
   huggingface,
+  nvidia,
+}
+
+enum ProviderApi {
+  openAiCompatible,
+  openAiResponses,
+  anthropicMessages,
+}
+
+extension ProviderApiX on ProviderApi {
+  String get label => switch (this) {
+    ProviderApi.openAiCompatible => 'OpenAI Compatible',
+    ProviderApi.openAiResponses => 'OpenAI Responses',
+    ProviderApi.anthropicMessages => 'Anthropic Messages',
+  };
+
+  String get defaultChatPath => switch (this) {
+    ProviderApi.openAiCompatible => '/chat/completions',
+    ProviderApi.openAiResponses => '/responses',
+    ProviderApi.anthropicMessages => '/messages',
+  };
 }
 
 extension ProviderPresetX on ProviderPreset {
@@ -29,6 +50,7 @@ extension ProviderPresetX on ProviderPreset {
         ProviderPreset.cerebras => 'Cerebras',
         ProviderPreset.xai => 'xAI',
         ProviderPreset.huggingface => 'Hugging Face',
+        ProviderPreset.nvidia => 'NVIDIA',
       };
 }
 
@@ -59,6 +81,7 @@ class ProviderConfig {
   final String id;
   final String name;
   final ProviderPreset preset;
+  final ProviderApi apiType;
   final String baseUrl;
   final String modelsPath;
   final String chatPath;
@@ -74,12 +97,18 @@ class ProviderConfig {
   /// provider has a manual list, because listing models by hand means "these
   /// and only these".
   final bool manualModelsOnly;
+
+  /// **Free models only** (custom providers): register just the models the
+  /// provider currently prices at zero, exactly like the built-in presets do.
+  /// New free models still arrive with every sync; paid ones are skipped.
+  final bool freeOnly;
   final String apiKey;
 
   const ProviderConfig({
     required this.id,
     required this.name,
     required this.preset,
+    this.apiType = ProviderApi.openAiCompatible,
     required this.baseUrl,
     required this.modelsPath,
     required this.chatPath,
@@ -88,10 +117,15 @@ class ProviderConfig {
     required this.assumeAllFree,
     this.manualModels = const [],
     this.manualModelsOnly = false,
+    this.freeOnly = false,
     this.apiKey = '',
   });
 
   bool get isCustom => preset == ProviderPreset.custom;
+
+  /// Whether sync keeps only the free part of the catalogue: always for the
+  /// built-in presets, for a custom provider only when the user ticked *Free*.
+  bool get registersFreeOnly => !isCustom || freeOnly;
 
   /// True when nothing can authenticate requests: no API key and no custom
   /// header that looks like a credential (some gateways auth via headers).
@@ -108,6 +142,7 @@ class ProviderConfig {
 
   ProviderConfig copyWith({
     String? name,
+    ProviderApi? apiType,
     String? baseUrl,
     String? modelsPath,
     String? chatPath,
@@ -116,12 +151,14 @@ class ProviderConfig {
     bool? assumeAllFree,
     List<ManualModel>? manualModels,
     bool? manualModelsOnly,
+    bool? freeOnly,
     String? apiKey,
   }) =>
       ProviderConfig(
         id: id,
         name: name ?? this.name,
         preset: preset,
+        apiType: apiType ?? this.apiType,
         baseUrl: baseUrl ?? this.baseUrl,
         modelsPath: modelsPath ?? this.modelsPath,
         chatPath: chatPath ?? this.chatPath,
@@ -130,6 +167,7 @@ class ProviderConfig {
         assumeAllFree: assumeAllFree ?? this.assumeAllFree,
         manualModels: manualModels ?? this.manualModels,
         manualModelsOnly: manualModelsOnly ?? this.manualModelsOnly,
+        freeOnly: freeOnly ?? this.freeOnly,
         apiKey: apiKey ?? this.apiKey,
       );
 
@@ -137,6 +175,7 @@ class ProviderConfig {
         'id': id,
         'name': name,
         'preset': preset.index,
+        'apiType': apiType.name,
         'baseUrl': baseUrl,
         'modelsPath': modelsPath,
         'chatPath': chatPath,
@@ -145,6 +184,7 @@ class ProviderConfig {
         'assumeAllFree': assumeAllFree,
         'manualModels': manualModels.map((m) => m.toJson()).toList(),
         'manualModelsOnly': manualModelsOnly,
+        'freeOnly': freeOnly,
       };
 
   factory ProviderConfig.fromJson(Map<String, dynamic> json) {
@@ -158,6 +198,10 @@ class ProviderConfig {
       preset: ProviderPreset
           .values[((json['preset'] as num?)?.toInt() ?? 3)
               .clamp(0, ProviderPreset.values.length - 1)],
+      apiType: ProviderApi.values.firstWhere(
+        (api) => api.name == json['apiType'],
+        orElse: () => ProviderApi.openAiCompatible,
+      ),
       baseUrl: (json['baseUrl'] ?? '') as String,
       modelsPath: (json['modelsPath'] ?? '/models') as String,
       chatPath: (json['chatPath'] ?? '/chat/completions') as String,
@@ -169,6 +213,7 @@ class ProviderConfig {
       // Records saved before this flag existed keep a curated list curated.
       manualModelsOnly:
           (json['manualModelsOnly'] as bool?) ?? manual.isNotEmpty,
+      freeOnly: (json['freeOnly'] ?? false) as bool,
     );
   }
 
@@ -187,6 +232,7 @@ class ProviderConfig {
       ProviderPreset.cerebras => 'cerebras',
       ProviderPreset.xai => 'xai',
       ProviderPreset.huggingface => 'huggingface',
+      ProviderPreset.nvidia => 'nvidia',
       ProviderPreset.custom => null,
     };
     final endpoints = switch (preset) {
@@ -244,6 +290,11 @@ class ProviderConfig {
       ProviderPreset.huggingface => (
           baseUrl: 'https://router.huggingface.co/v1',
           assumeAllFree: false,
+          extraHeaders: const <String, String>{},
+        ),
+      ProviderPreset.nvidia => (
+          baseUrl: 'https://integrate.api.nvidia.com/v1',
+          assumeAllFree: true,
           extraHeaders: const <String, String>{},
         ),
       ProviderPreset.custom => (

@@ -9,6 +9,32 @@ extension TunnelModeX on TunnelMode {
       };
 }
 
+/// Sync interval presets offered in the UI (minutes). `daily` is what the
+/// "check once a day for new models" requirement maps to; shorter intervals
+/// simply find new free models sooner.
+class SyncInterval {
+  const SyncInterval._();
+
+  static const int daily = 24 * 60;
+
+  static const List<({int minutes, String label})> presets = [
+    (minutes: 15, label: 'Every 15 min'),
+    (minutes: 30, label: 'Every 30 min'),
+    (minutes: 60, label: 'Hourly'),
+    (minutes: 360, label: 'Every 6 hours'),
+    (minutes: 720, label: 'Every 12 hours'),
+    (minutes: daily, label: 'Daily'),
+  ];
+
+  static String describe(int minutes) {
+    for (final p in presets) {
+      if (p.minutes == minutes) return p.label;
+    }
+    if (minutes % 60 == 0) return 'Every ${minutes ~/ 60} hours';
+    return 'Every $minutes min';
+  }
+}
+
 /// Non-secret application settings, persisted to SharedPreferences as JSON.
 /// Secrets (provider API keys, tunnel token, local proxy key) live in
 /// flutter_secure_storage — see [SettingsService].
@@ -31,7 +57,23 @@ class AppSettings {
 
   /// Let `auto` inspect the request and start small for trivial/simple tasks
   /// instead of always using the strongest model first.
+  ///
+  /// **Off by default**: `auto` then always offers the newest / strongest
+  /// models first and only walks down to weaker ones on failure.
   final bool smartTaskRouting;
+
+  /// Automatically **retire** models that stop working for free:
+  ///  * a real request (or the daily health probe) answers "payment
+  ///    required", "no longer free", "model deprecated / not found" → the
+  ///    model leaves the pool (`/v1/models`, routing, Models page) until it
+  ///    is restored or has been gone for a day and gets re-checked;
+  ///  * rate limits / timeouts / 5xx only cool a model down for a few minutes.
+  final bool autoRetireBroken;
+
+  /// Connect the Cloudflare tunnel right after the proxy starts at launch
+  /// (quick tunnels get a fresh `https://*.trycloudflare.com` host each time;
+  /// Claude Code's settings.json is kept in sync by `claudeCodeKeepInSync`).
+  final bool startTunnelOnLaunch;
 
   final ThemeMode themeMode;
   final bool startProxyOnLaunch;
@@ -67,7 +109,9 @@ class AppSettings {
     this.showFreeOnly = true,
     this.exposeAutoModel = true,
     this.autoModelOnly = false,
-    this.smartTaskRouting = true,
+    this.smartTaskRouting = false,
+    this.autoRetireBroken = true,
+    this.startTunnelOnLaunch = false,
     this.themeMode = ThemeMode.system,
     this.startProxyOnLaunch = true,
     this.minimizeToTray = true,
@@ -79,6 +123,10 @@ class AppSettings {
     this.claudeCodeAutoModels = true,
     this.claudeCodePath = '',
   });
+
+  /// Bumped whenever a default changes meaning so that settings saved by an
+  /// older build can be migrated instead of silently keeping the old default.
+  static const int schema = 2;
 
   factory AppSettings.defaults() => const AppSettings();
 
@@ -94,6 +142,8 @@ class AppSettings {
     bool? exposeAutoModel,
     bool? autoModelOnly,
     bool? smartTaskRouting,
+    bool? autoRetireBroken,
+    bool? startTunnelOnLaunch,
     ThemeMode? themeMode,
     bool? startProxyOnLaunch,
     bool? minimizeToTray,
@@ -120,6 +170,8 @@ class AppSettings {
         exposeAutoModel: exposeAutoModel ?? this.exposeAutoModel,
         autoModelOnly: autoModelOnly ?? this.autoModelOnly,
         smartTaskRouting: smartTaskRouting ?? this.smartTaskRouting,
+        autoRetireBroken: autoRetireBroken ?? this.autoRetireBroken,
+        startTunnelOnLaunch: startTunnelOnLaunch ?? this.startTunnelOnLaunch,
         themeMode: themeMode ?? this.themeMode,
         startProxyOnLaunch: startProxyOnLaunch ?? this.startProxyOnLaunch,
         minimizeToTray: minimizeToTray ?? this.minimizeToTray,
@@ -134,6 +186,7 @@ class AppSettings {
       );
 
   Map<String, dynamic> toJson() => {
+        'schema': schema,
         'port': port,
         'bindLan': bindLan,
         'requireAuth': requireAuth,
@@ -145,6 +198,8 @@ class AppSettings {
         'exposeAutoModel': exposeAutoModel,
         'autoModelOnly': autoModelOnly,
         'smartTaskRouting': smartTaskRouting,
+        'autoRetireBroken': autoRetireBroken,
+        'startTunnelOnLaunch': startTunnelOnLaunch,
         'themeMode': themeMode.index,
         'startProxyOnLaunch': startProxyOnLaunch,
         'minimizeToTray': minimizeToTray,
@@ -157,32 +212,44 @@ class AppSettings {
         'claudeCodePath': claudeCodePath,
       };
 
-  factory AppSettings.fromJson(Map<String, dynamic> j) => AppSettings(
-        port: (j['port'] as num?)?.toInt() ?? 8080,
-        bindLan: (j['bindLan'] ?? false) as bool,
-        requireAuth: (j['requireAuth'] ?? true) as bool,
-        autoSync: (j['autoSync'] ?? true) as bool,
-        syncIntervalMinutes: (j['syncIntervalMinutes'] as num?)?.toInt() ?? 30,
-        upstreamTimeoutSeconds:
-            (j['upstreamTimeoutSeconds'] as num?)?.toInt() ?? 90,
-        defaultModel: j['defaultModel'] as String?,
-        showFreeOnly: (j['showFreeOnly'] ?? true) as bool,
-        exposeAutoModel: (j['exposeAutoModel'] ?? true) as bool,
-        autoModelOnly: (j['autoModelOnly'] ?? false) as bool,
-        smartTaskRouting: (j['smartTaskRouting'] ?? true) as bool,
-        themeMode:
-            ThemeMode.values[((j['themeMode'] as num?)?.toInt() ?? 0).clamp(0, 2)],
-        startProxyOnLaunch: (j['startProxyOnLaunch'] ?? true) as bool,
-        minimizeToTray: (j['minimizeToTray'] ?? true) as bool,
-        tunnelMode: TunnelMode
-            .values[((j['tunnelMode'] as num?)?.toInt() ?? 1).clamp(0, 1)],
-        publicHostname: (j['publicHostname'] ?? '') as String,
-        cloudflaredPath: (j['cloudflaredPath'] ?? '') as String,
-        claudeCodeUseTunnel: (j['claudeCodeUseTunnel'] ?? false) as bool,
-        claudeCodeKeepInSync: (j['claudeCodeKeepInSync'] ?? true) as bool,
-        claudeCodeAutoModels: (j['claudeCodeAutoModels'] ?? true) as bool,
-        claudeCodePath: (j['claudeCodePath'] ?? '') as String,
-      );
+  factory AppSettings.fromJson(Map<String, dynamic> j) {
+    // Schema 1 saved `smartTaskRouting: true` because that *was* the default,
+    // not because the user chose it. Schema 2 makes "strongest first" the
+    // default, so a schema-1 record is migrated to the new default; anyone
+    // who really wants task-based routing flips the switch back on.
+    final savedSchema = (j['schema'] as num?)?.toInt() ?? 1;
+    final smartRouting = savedSchema >= 2
+        ? (j['smartTaskRouting'] ?? false) as bool
+        : false;
+    return AppSettings(
+      port: (j['port'] as num?)?.toInt() ?? 8080,
+      bindLan: (j['bindLan'] ?? false) as bool,
+      requireAuth: (j['requireAuth'] ?? true) as bool,
+      autoSync: (j['autoSync'] ?? true) as bool,
+      syncIntervalMinutes: (j['syncIntervalMinutes'] as num?)?.toInt() ?? 30,
+      upstreamTimeoutSeconds:
+          (j['upstreamTimeoutSeconds'] as num?)?.toInt() ?? 90,
+      defaultModel: j['defaultModel'] as String?,
+      showFreeOnly: (j['showFreeOnly'] ?? true) as bool,
+      exposeAutoModel: (j['exposeAutoModel'] ?? true) as bool,
+      autoModelOnly: (j['autoModelOnly'] ?? false) as bool,
+      smartTaskRouting: smartRouting,
+      autoRetireBroken: (j['autoRetireBroken'] ?? true) as bool,
+      startTunnelOnLaunch: (j['startTunnelOnLaunch'] ?? false) as bool,
+      themeMode:
+          ThemeMode.values[((j['themeMode'] as num?)?.toInt() ?? 0).clamp(0, 2)],
+      startProxyOnLaunch: (j['startProxyOnLaunch'] ?? true) as bool,
+      minimizeToTray: (j['minimizeToTray'] ?? true) as bool,
+      tunnelMode: TunnelMode
+          .values[((j['tunnelMode'] as num?)?.toInt() ?? 1).clamp(0, 1)],
+      publicHostname: (j['publicHostname'] ?? '') as String,
+      cloudflaredPath: (j['cloudflaredPath'] ?? '') as String,
+      claudeCodeUseTunnel: (j['claudeCodeUseTunnel'] ?? false) as bool,
+      claudeCodeKeepInSync: (j['claudeCodeKeepInSync'] ?? true) as bool,
+      claudeCodeAutoModels: (j['claudeCodeAutoModels'] ?? true) as bool,
+      claudeCodePath: (j['claudeCodePath'] ?? '') as String,
+    );
+  }
 }
 
 const _sentinel = Object();

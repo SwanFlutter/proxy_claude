@@ -1,8 +1,9 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:window_manager/window_manager.dart';
+import 'package:window_manager/legacy.dart';
+
 import 'app.dart';
 import 'services/log_service.dart';
 import 'services/model_registry.dart';
@@ -37,13 +38,15 @@ Future<void> main() async {
     pathOverride: () => settingsService.appSettings.cloudflaredPath,
   );
 
-  runApp(ProviderScope(
-    overrides: [
-      logServiceProvider.overrideWithValue(logs),
-      settingsServiceProvider.overrideWithValue(settingsService),
-      registryProvider.overrideWithValue(registry),
-      tunnelManagerProvider.overrideWithValue(tunnelManager),
-    ],
-    child: const ProxyHubApp(),
-  ));
+  runApp(
+    ProviderScope(
+      overrides: [
+        logServiceProvider.overrideWithValue(logs),
+        settingsServiceProvider.overrideWithValue(settingsService),
+        registryProvider.overrideWithValue(registry),
+        tunnelManagerProvider.overrideWithValue(tunnelManager),
+      ],
+      child: const ProxyHubApp(),
+    ),
+  );
 }

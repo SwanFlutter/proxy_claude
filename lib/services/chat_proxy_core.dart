@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import '../core/failure_classifier.dart';
 import '../core/model_router.dart';
 import '../core/utils.dart';
 import '../models/log_entry.dart';
@@ -60,13 +61,22 @@ List<FailoverCandidate> buildAutoChain({
   AutoPlan? plan,
   ProviderConfig? forcedProvider,
   int maxCandidates = 10,
+  Set<String>? skipKeys,
 }) {
   final allowed = <String>{for (final p in providers) p.id};
-  final pool = models
-      .where((m) =>
-          allowed.contains(m.providerId) &&
-          (forcedProvider == null || m.providerId == forcedProvider.id))
-      .toList();
+  bool eligible(ModelInfo m) =>
+      allowed.contains(m.providerId) &&
+      (forcedProvider == null || m.providerId == forcedProvider.id) &&
+      !(skipKeys?.contains(m.key) ?? false);
+  // Models in cooldown are skipped — unless that would leave nothing at all.
+  var pool = models.where(eligible).toList();
+  if (pool.isEmpty && skipKeys != null && skipKeys.isNotEmpty) {
+    pool = models
+        .where((m) =>
+            allowed.contains(m.providerId) &&
+            (forcedProvider == null || m.providerId == forcedProvider.id))
+        .toList();
+  }
 
   final target = targetTier ??
       (plan != null
@@ -117,6 +127,11 @@ ChainResult buildChain({
   int autoMaxCandidates = 10,
   bool smartTaskRouting = true,
   Map<String, dynamic>? requestBody,
+
+  /// Models currently cooling down (repeated rate limits / timeouts). They
+  /// are skipped for *auto* routing and fallbacks; an explicitly requested
+  /// model is still honoured.
+  Set<String>? skipKeys,
 }) {
   final chain = <FailoverCandidate>[];
   final seen = <String>{};
@@ -141,6 +156,8 @@ ChainResult buildChain({
     if (f != 0) return f;
     return a.id.compareTo(b.id);
   }
+
+  bool skipped(ModelInfo m) => skipKeys?.contains(m.key) ?? false;
 
   var bare = requestedModel.trim();
   // Claude Code appends a `[1m]` context-window suffix to model names
@@ -211,6 +228,7 @@ ChainResult buildChain({
       targetTier: target,
       forcedProvider: forced,
       maxCandidates: autoMaxCandidates,
+      skipKeys: skipKeys,
     );
     return ChainResult(
       chain: autoChain,
@@ -254,6 +272,7 @@ ChainResult buildChain({
       targetTier: plan.targetTier,
       forcedProvider: forced,
       maxCandidates: autoMaxCandidates,
+      skipKeys: skipKeys,
     )) {
       push(c.provider, c.model);
     }
@@ -273,7 +292,8 @@ ChainResult buildChain({
     if (defaultInfo != null && defaultProv != null) push(defaultProv, defaultInfo);
 
     final siblings = models
-        .where((m) => m.providerId == prim.providerId && m.id != prim.id)
+        .where((m) =>
+            m.providerId == prim.providerId && m.id != prim.id && !skipped(m))
         .toList()
       ..sort(freeFirst);
     for (final m in siblings.take(2)) {
@@ -289,7 +309,10 @@ ChainResult buildChain({
   for (final p in providers) {
     if (chain.length >= maxCandidates) break;
     if (primary != null && p.id == primary.providerId) continue;
-    final own = models.where((m) => m.providerId == p.id).toList()..sort(freeFirst);
+    final own = models
+        .where((m) => m.providerId == p.id && !skipped(m))
+        .toList()
+      ..sort(freeFirst);
     if (own.isNotEmpty) push(p, own.first);
   }
 
@@ -368,6 +391,11 @@ class ChatOutcome {
 /// The heart of the proxy: resolves the requested model, injects provider
 /// credentials, forwards the request and fails over on
 /// 401/403/404/408/429/5xx/timeout/network errors.
+///
+/// Every attempt also feeds the health bookkeeping: a model answering "no
+/// longer free / discontinued" is **retired** right away (when
+/// [autoRetire] is on), repeated rate limits / timeouts cool it down, and a
+/// success clears both.
 class ChatProxyCore {
   ChatProxyCore({
     required this.registry,
@@ -377,8 +405,10 @@ class ChatProxyCore {
     required this.logs,
     bool Function()? smartTaskRouting,
     int Function()? autoMaxCandidates,
+    bool Function()? autoRetire,
   })  : smartTaskRouting = smartTaskRouting ?? (() => true),
-        autoMaxCandidates = autoMaxCandidates ?? (() => 10);
+        autoMaxCandidates = autoMaxCandidates ?? (() => 10),
+        autoRetire = autoRetire ?? (() => true);
 
   final ModelRegistry registry;
   final List<ProviderConfig> Function() enabledProviders;
@@ -391,6 +421,23 @@ class ChatProxyCore {
 
   /// How many models the `auto` chain may try before giving up.
   final int Function() autoMaxCandidates;
+
+  /// Retire models that answer "payment required / no longer free / gone".
+  final bool Function() autoRetire;
+
+  /// Provider-level warnings (account limit / bad key) are logged once per
+  /// provider per 10 minutes instead of once per attempt.
+  final Map<String, DateTime> _providerWarnings = {};
+
+  void _warnProvider(ProviderConfig p, String message) {
+    final last = _providerWarnings[p.id];
+    final now = DateTime.now();
+    if (last != null && now.difference(last) < const Duration(minutes: 10)) {
+      return;
+    }
+    _providerWarnings[p.id] = now;
+    logs.error(LogCategory.provider, '${p.name}: $message');
+  }
 
   Future<ChatOutcome> chat(
     Map<String, dynamic> body, {
@@ -408,6 +455,7 @@ class ChatProxyCore {
       autoMaxCandidates: autoMaxCandidates(),
       smartTaskRouting: smartTaskRouting(),
       requestBody: body,
+      skipKeys: registry.coolingDownKeys,
     );
     final chain = result.chain;
     final auto = result.auto;
@@ -444,11 +492,13 @@ class ChatProxyCore {
         final line = _attemptLine(i, chain.length, cand, 'timeout', sw.elapsedMilliseconds);
         attemptLines.add(line);
         logs.warn(LogCategory.request, '$line — failing over');
+        registry.recordTransientFailure(cand.model.key, 'timeout');
         continue;
       } catch (e) {
         final line = _attemptLine(i, chain.length, cand, 'network error', sw.elapsedMilliseconds);
         attemptLines.add(line);
         logs.warn(LogCategory.request, '$line — $e — failing over');
+        registry.recordTransientFailure(cand.model.key, 'network error');
         continue;
       }
 
@@ -456,6 +506,7 @@ class ChatProxyCore {
       final status = resp.statusCode;
 
       if (status >= 200 && status < 300) {
+        registry.recordSuccess(cand.model.key);
         if (wantStream) {
           final stream = resp.stream
               .transform<List<int>>(StreamTransformer.fromHandlers(
@@ -521,18 +572,8 @@ class ChatProxyCore {
       // A 400 that clearly indicates context/token overflow IS model-specific
       // (e.g. Claude Code's huge system prompt vs a small free model) — retry
       // the next candidate. Other 400s are malformed requests → passthrough.
-      final looksContextOverflow = status == 400 &&
-          RegExp(
-              r'context (length|window)|maximum context|too (many|long) (tokens|prompt)|exceed[s]? (the )?(maximum|context|model)|input tokens|prompt is too long',
-              caseSensitive: false)
-              .hasMatch(errText);
-      final retryable = status == 408 ||
-          status == 429 ||
-          status == 401 ||
-          status == 403 ||
-          status == 404 ||
-          status >= 500 ||
-          looksContextOverflow;
+      final kind = FailureClassifier.classify(status: status, body: errText);
+      final retryable = kind.retryable;
       if (!retryable) {
         logs.warn(LogCategory.request, _attemptLine(i, chain.length, cand, 'HTTP $status', ttfbMs));
         return ChatOutcome.error(
@@ -549,6 +590,31 @@ class ChatProxyCore {
       final line = _attemptLine(i, chain.length, cand, 'HTTP $status', ttfbMs);
       attemptLines.add(line);
       logs.warn(LogCategory.request, '$line — failing over ($lastSnippet)');
+
+      // Health bookkeeping — see ModelRegistry.
+      switch (kind) {
+        case FailureKind.notFree:
+          if (autoRetire()) {
+            registry.retire(
+              cand.provider.id,
+              cand.model.id,
+              FailureClassifier.describe(kind, status, errText),
+            );
+          } else {
+            registry.recordTransientFailure(
+                cand.model.key, FailureClassifier.describe(kind, status, errText));
+          }
+        case FailureKind.accountLimit:
+          _warnProvider(
+              cand.provider, 'account limit / billing — $lastSnippet');
+        case FailureKind.auth:
+          _warnProvider(cand.provider,
+              'rejected the API key (HTTP $status) — check the key in Providers');
+        case FailureKind.transient:
+        case FailureKind.badRequest:
+          registry.recordTransientFailure(
+              cand.model.key, FailureClassifier.describe(kind, status, errText));
+      }
     }
 
     return ChatOutcome.error(

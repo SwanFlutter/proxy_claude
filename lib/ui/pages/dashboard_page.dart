@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../../core/model_router.dart';
 import '../../models/log_entry.dart';
 import '../../models/settings.dart';
 import '../../services/log_service.dart';
-import '../../services/tunnel_manager.dart' show TunnelRuntime, TunnelStatus;
+import '../../services/tunnel_manager.dart'
+    show TunnelManager, TunnelRuntime, TunnelStatus;
 import '../../state/controllers.dart';
 import '../widgets/common.dart';
 
@@ -26,113 +28,140 @@ class DashboardPage extends ConsumerWidget {
 
     // What the virtual `auto` model currently has to choose from.
     final providerIds = models.map((m) => m.providerId).toSet();
-    final strongCount =
-        models.where((m) => ModelCapability.tier(m) == ModelTier.strong).length;
+    final strongCount = models
+        .where((m) => ModelCapability.tier(m) == ModelTier.strong)
+        .length;
     final balancedCount = models
         .where((m) => ModelCapability.tier(m) == ModelTier.balanced)
         .length;
-    final lightCount =
-        models.where((m) => ModelCapability.tier(m) == ModelTier.light).length;
+    final lightCount = models
+        .where((m) => ModelCapability.tier(m) == ModelTier.light)
+        .length;
     final autoPool = providerIds.isEmpty
         ? 'No models synced yet'
         : '${providerIds.length} provider(s) · $strongCount strong · '
-            '$balancedCount balanced · $lightCount light';
+              '$balancedCount balanced · $lightCount light';
+
+    final registry = ref.watch(registryProvider);
+    final retiredCount = registry.retiredCount;
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(12),
       children: [
-        Wrap(
-          spacing: 12,
-          runSpacing: 12,
-          children: [
-            _StatusCard(
-              width: 258,
-              icon: Icons.dns,
-              label: 'Proxy',
-              value: switch (proxy.status) {
-                ProxyStatus.stopped => 'Stopped',
-                ProxyStatus.starting => 'Starting…',
-                ProxyStatus.running => 'Running',
-                ProxyStatus.error => 'Error',
-              },
-              subline: proxy.status == ProxyStatus.running
-                  ? 'http://${proxy.host == '0.0.0.0' ? '127.0.0.1' : proxy.host}:${proxy.port}/v1'
-                  : (proxy.error ?? 'Port ${settings.port}'),
-              color: switch (proxy.status) {
-                ProxyStatus.running => Colors.green,
-                ProxyStatus.starting => Colors.orange,
-                ProxyStatus.error => Theme.of(context).colorScheme.error,
-                ProxyStatus.stopped => Colors.grey,
-              },
-            ),
-            _StatusCard(
-              width: 258,
-              icon: Icons.cloud_outlined,
-              label: 'Tunnel',
-              value: switch (tunnel.status) {
-                TunnelStatus.idle || TunnelStatus.stopped => 'Disconnected',
-                TunnelStatus.downloading => 'Downloading…',
-                TunnelStatus.starting => 'Connecting…',
-                TunnelStatus.connected => 'Connected',
-                TunnelStatus.error => 'Error',
-              },
-              subline: tunnel.error ??
-                  tunnel.publicUrl ??
-                  switch (settings.tunnelMode) {
-                    TunnelMode.token => settings.publicHostname.isEmpty
-                        ? 'Token mode — hostname not set'
-                        : settings.publicHostname,
-                    TunnelMode.quick => 'Quick tunnel',
+        LayoutBuilder(
+          builder: (context, constraints) {
+            const gap = 8.0;
+            final columns = constraints.maxWidth >= 900
+                ? 4
+                : constraints.maxWidth >= 520
+                ? 2
+                : 1;
+            final rawWidth =
+                (constraints.maxWidth - (gap * (columns - 1))) / columns;
+            final cardWidth = (columns == 4 ? rawWidth.clamp(0, 210) : rawWidth)
+                .toDouble();
+            return Wrap(
+              spacing: gap,
+              runSpacing: gap,
+              children: [
+                _StatusCard(
+                  width: cardWidth,
+                  icon: Icons.dns,
+                  label: 'Proxy',
+                  value: switch (proxy.status) {
+                    ProxyStatus.stopped => 'Stopped',
+                    ProxyStatus.starting => 'Starting…',
+                    ProxyStatus.running => 'Running',
+                    ProxyStatus.error => 'Error',
                   },
-              color: switch (tunnel.status) {
-                TunnelStatus.connected => Colors.green,
-                TunnelStatus.starting || TunnelStatus.downloading => Colors.orange,
-                TunnelStatus.error => Theme.of(context).colorScheme.error,
-                TunnelStatus.idle || TunnelStatus.stopped => Colors.grey,
-              },
-            ),
-            _StatusCard(
-              width: 258,
-              icon: Icons.sync,
-              label: 'Model Sync',
-              value: sync.syncing
-                  ? 'Syncing…'
-                  : (sync.lastSummary ?? 'Not synced yet'),
-              subline: sync.lastSyncAt == null
-                  ? (sync.lastError ?? 'Auto-sync every ${settings.syncIntervalMinutes} min')
-                  : 'Last: ${TimeOfDay.fromDateTime(sync.lastSyncAt!).format(context)}'
-                    '${sync.nextSyncAt != null ? ' · next ${TimeOfDay.fromDateTime(sync.nextSyncAt!).format(context)}' : ''}',
-              color: sync.syncing
-                  ? Colors.orange
-                  : (sync.lastError != null
-                      ? Theme.of(context).colorScheme.error
-                      : (sync.lastSyncAt != null ? Colors.green : Colors.grey)),
-              busy: sync.syncing,
-            ),
-            _StatusCard(
-              width: 258,
-              icon: Icons.category_outlined,
-              label: 'Providers',
-              value: totalProviders == 0
-                  ? '—'
-                  : '$okProviders/$totalProviders healthy',
-              subline: '${models.length} models cached · $freeCount free',
-              color: totalProviders == 0
-                  ? Colors.grey
-                  : (okProviders == totalProviders
-                      ? Colors.green
-                      : (okProviders == 0
-                          ? Theme.of(context).colorScheme.error
-                          : Colors.orange)),
-            ),
-          ],
+                  subline: proxy.status == ProxyStatus.running
+                      ? 'http://${proxy.host == '0.0.0.0' ? '127.0.0.1' : proxy.host}:${proxy.port}/v1'
+                      : (proxy.error ?? 'Port ${settings.port}'),
+                  color: switch (proxy.status) {
+                    ProxyStatus.running => Colors.green,
+                    ProxyStatus.starting => Colors.orange,
+                    ProxyStatus.error => Theme.of(context).colorScheme.error,
+                    ProxyStatus.stopped => Colors.grey,
+                  },
+                ),
+                _StatusCard(
+                  width: cardWidth,
+                  icon: Icons.cloud_outlined,
+                  label: 'Tunnel',
+                  value: switch (tunnel.status) {
+                    TunnelStatus.idle || TunnelStatus.stopped => 'Disconnected',
+                    TunnelStatus.downloading => 'Downloading…',
+                    TunnelStatus.starting => 'Connecting…',
+                    TunnelStatus.connected => 'Connected',
+                    TunnelStatus.error => 'Error',
+                  },
+                  subline:
+                      tunnel.error ??
+                      tunnel.publicUrl ??
+                      switch (settings.tunnelMode) {
+                        TunnelMode.token =>
+                          settings.publicHostname.isEmpty
+                              ? 'Token mode — hostname not set'
+                              : settings.publicHostname,
+                        TunnelMode.quick => 'Quick tunnel',
+                      },
+                  color: switch (tunnel.status) {
+                    TunnelStatus.connected => Colors.green,
+                    TunnelStatus.starting ||
+                    TunnelStatus.downloading => Colors.orange,
+                    TunnelStatus.error => Theme.of(context).colorScheme.error,
+                    TunnelStatus.idle || TunnelStatus.stopped => Colors.grey,
+                  },
+                ),
+                _StatusCard(
+                  width: cardWidth,
+                  icon: Icons.sync,
+                  label: 'Model Sync',
+                  value: sync.syncing
+                      ? 'Syncing…'
+                      : (sync.lastSummary ?? 'Not synced yet'),
+                  subline: sync.lastSyncAt == null
+                      ? (sync.lastError ??
+                            'Auto-sync every ${settings.syncIntervalMinutes} min')
+                      : 'Last: ${TimeOfDay.fromDateTime(sync.lastSyncAt!).format(context)}'
+                            '${sync.nextSyncAt != null ? ' · next ${TimeOfDay.fromDateTime(sync.nextSyncAt!).format(context)}' : ''}',
+                  color: sync.syncing
+                      ? Colors.orange
+                      : (sync.lastError != null
+                            ? Theme.of(context).colorScheme.error
+                            : (sync.lastSyncAt != null
+                                  ? Colors.green
+                                  : Colors.grey)),
+                  busy: sync.syncing,
+                ),
+                _StatusCard(
+                  width: cardWidth,
+                  icon: Icons.category_outlined,
+                  label: 'Providers',
+                  value: totalProviders == 0
+                      ? '—'
+                      : '$okProviders/$totalProviders healthy',
+                  subline: '${models.length} models cached · $freeCount free'
+                      '${retiredCount > 0 ? ' · $retiredCount retired' : ''}',
+                  color: totalProviders == 0
+                      ? Colors.grey
+                      : (okProviders == totalProviders
+                            ? Colors.green
+                            : (okProviders == 0
+                                  ? Theme.of(context).colorScheme.error
+                                  : Colors.orange)),
+                ),
+              ],
+            );
+          },
         ),
         const SizedBox(height: 12),
         _EndpointsCard(
-            proxy: proxy,
-            tunnel: tunnel,
-            settings: settings,
-            autoPool: autoPool),
+          proxy: proxy,
+          tunnel: tunnel,
+          settings: settings,
+          autoPool: autoPool,
+        ),
         const SizedBox(height: 12),
         _QuickActions(proxy: proxy, tunnel: tunnel),
         const SizedBox(height: 12),
@@ -169,40 +198,55 @@ class _StatusCard extends StatelessWidget {
       child: Card(
         margin: EdgeInsets.zero,
         child: Padding(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.all(10),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(icon, size: 22, color: color),
-              const SizedBox(width: 12),
+              Icon(icon, size: 18, color: color),
+              const SizedBox(width: 8),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(children: [
-                      Text(label.toUpperCase(),
+                    Row(
+                      children: [
+                        Text(
+                          label.toUpperCase(),
                           style: theme.textTheme.labelSmall?.copyWith(
-                              letterSpacing: 0.8,
-                              color: theme.colorScheme.outline)),
-                      const Spacer(),
-                      if (busy)
-                        const SizedBox(
+                            fontSize: 10,
+                            letterSpacing: 0.5,
+                            color: theme.colorScheme.outline,
+                          ),
+                        ),
+                        const Spacer(),
+                        if (busy)
+                          const SizedBox(
                             width: 12,
                             height: 12,
-                            child: CircularProgressIndicator(strokeWidth: 2))
-                      else
-                        StatusDot(color: color),
-                    ]),
-                    const SizedBox(height: 6),
-                    Text(value,
-                        style: theme.textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w700)),
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        else
+                          StatusDot(color: color),
+                      ],
+                    ),
                     const SizedBox(height: 4),
-                    Text(subline,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall
-                            ?.copyWith(color: theme.colorScheme.outline)),
+                    Text(
+                      value,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      subline,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.outline,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -220,21 +264,23 @@ class _EndpointsCard extends ConsumerWidget {
   final AppSettings settings;
   final String autoPool;
 
-  const _EndpointsCard(
-      {required this.proxy,
-      required this.tunnel,
-      required this.settings,
-      this.autoPool = ''});
+  const _EndpointsCard({
+    required this.proxy,
+    required this.tunnel,
+    required this.settings,
+    this.autoPool = '',
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final localUrl =
-        'http://127.0.0.1:${settings.port}/v1';
-    final publicUrl = settings.tunnelMode == TunnelMode.token
-        ? (settings.publicHostname.isEmpty
-            ? null
-            : 'https://${settings.publicHostname}')
-        : tunnel.publicUrl;
+    final localUrl = 'http://127.0.0.1:${settings.port}/v1';
+    // Cloudflare terminates TLS at its edge — the public link is always https.
+    final publicUrl = TunnelManager.normalizePublicUrl(
+      settings.tunnelMode == TunnelMode.token
+          ? settings.publicHostname
+          : (tunnel.publicUrl ?? ''),
+    );
+    final publicUrlShown = publicUrl.isEmpty ? null : publicUrl;
     final localKey = ref.read(settingsServiceProvider).localApiKey;
 
     return SectionCard(
@@ -243,38 +289,76 @@ class _EndpointsCard extends ConsumerWidget {
       child: Column(
         children: [
           _endpointRow(context, 'Local', localUrl, 'OpenAI base URL'),
-          if (publicUrl != null)
-            _endpointRow(context, 'Public', publicUrl, 'Via Cloudflare Tunnel'),
+          if (publicUrlShown != null)
+            _endpointRow(context, 'Public', publicUrlShown,
+                tunnel.status == TunnelStatus.connected
+                    ? 'SSL (https) · via Cloudflare Tunnel'
+                    : 'SSL (https) · via Cloudflare Tunnel — not connected'),
           _endpointRow(
-              context, 'Proxy key', localKey, 'Authorization: Bearer <key> / X-API-Key'),
+            context,
+            'Proxy key',
+            localKey,
+            'Authorization: Bearer <key> / X-API-Key',
+          ),
           if (settings.exposeAutoModel)
             _endpointRow(
-                context,
-                'Model',
-                AutoModel.canonical,
-                'One id for every provider — nothing to pick. $autoPool · '
-                    'variants: ${AutoModel.strongVariant}, ${AutoModel.fastVariant}'),
+              context,
+              'Model',
+              AutoModel.canonical,
+              'One id for every provider — nothing to pick. $autoPool · '
+                  'variants: ${AutoModel.strongVariant}, ${AutoModel.fastVariant}',
+            ),
         ],
       ),
     );
   }
 
   Widget _endpointRow(
-      BuildContext context, String label, String value, String hint) {
+    BuildContext context,
+    String label,
+    String value,
+    String hint,
+  ) {
     final theme = Theme.of(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
+      padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
         children: [
           SizedBox(
-              width: 76,
-              child: Text(label,
-                  style: theme.textTheme.labelMedium
-                      ?.copyWith(color: theme.colorScheme.outline))),
+            width: 68,
+            child: Text(
+              label,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontSize: 11,
+                color: theme.colorScheme.outline,
+              ),
+            ),
+          ),
           Expanded(
-            child: Text(value,
-                style: theme.textTheme.bodySmall?.copyWith(
-                    fontFamily: 'monospace', fontWeight: FontWeight.w600)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                if (hint.isNotEmpty)
+                  Text(
+                    hint,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontSize: 10,
+                      color: theme.colorScheme.outline,
+                    ),
+                  ),
+              ],
+            ),
           ),
           IconButton(
             visualDensity: VisualDensity.compact,
@@ -305,35 +389,76 @@ class _QuickActions extends ConsumerWidget {
         children: [
           if (proxy.status == ProxyStatus.running)
             FilledButton.tonalIcon(
-              onPressed: () => ref.read(proxyControllerProvider.notifier).stop(),
-              icon: const Icon(Icons.stop, size: 16),
-              label: const Text('Stop Proxy'),
+              onPressed: () =>
+                  ref.read(proxyControllerProvider.notifier).stop(),
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+              ),
+              icon: const Icon(Icons.stop, size: 14),
+              label: const Text('Stop Proxy', style: TextStyle(fontSize: 12)),
             )
           else
             FilledButton.icon(
-              onPressed: () => ref.read(proxyControllerProvider.notifier).start(),
-              icon: const Icon(Icons.play_arrow, size: 16),
-              label: const Text('Start Proxy'),
+              onPressed: () =>
+                  ref.read(proxyControllerProvider.notifier).start(),
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+              ),
+              icon: const Icon(Icons.play_arrow, size: 14),
+              label: const Text('Start Proxy', style: TextStyle(fontSize: 12)),
             ),
           if (tunnel.status == TunnelStatus.connected ||
               tunnel.status == TunnelStatus.starting)
             FilledButton.tonalIcon(
               onPressed: () =>
                   ref.read(tunnelControllerProvider.notifier).disconnect(),
-              icon: const Icon(Icons.link_off, size: 16),
-              label: const Text('Disconnect Tunnel'),
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+              ),
+              icon: const Icon(Icons.link_off, size: 14),
+              label: const Text(
+                'Disconnect Tunnel',
+                style: TextStyle(fontSize: 12),
+              ),
             )
           else
             FilledButton.tonalIcon(
               onPressed: () =>
                   ref.read(tunnelControllerProvider.notifier).connect(),
-              icon: const Icon(Icons.link, size: 16),
-              label: const Text('Connect Tunnel'),
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+              ),
+              icon: const Icon(Icons.link, size: 14),
+              label: const Text(
+                'Connect Tunnel',
+                style: TextStyle(fontSize: 12),
+              ),
             ),
           FilledButton.tonalIcon(
-            onPressed: () => ref.read(syncControllerProvider.notifier).syncNow(),
-            icon: const Icon(Icons.refresh, size: 16),
-            label: const Text('Sync Models'),
+            onPressed: () =>
+                ref.read(syncControllerProvider.notifier).syncNow(),
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            ),
+            icon: const Icon(Icons.refresh, size: 14),
+            label: const Text('Sync Models', style: TextStyle(fontSize: 12)),
           ),
         ],
       ),
@@ -359,9 +484,12 @@ class _RecentActivity extends StatelessWidget {
           if (entries.isEmpty) {
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Text('No activity yet.',
-                  style: theme.textTheme.bodySmall
-                      ?.copyWith(color: theme.colorScheme.outline)),
+              child: Text(
+                'No activity yet.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.outline,
+                ),
+              ),
             );
           }
           return Column(
@@ -375,13 +503,23 @@ class _RecentActivity extends StatelessWidget {
                       const SizedBox(width: 8),
                       SizedBox(
                         width: 56,
-                        child: Text(e.timeLabel,
-                            style: theme.textTheme.labelSmall
-                                ?.copyWith(color: theme.colorScheme.outline)),
+                        child: Text(
+                          e.timeLabel,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontSize: 10,
+                            color: theme.colorScheme.outline,
+                          ),
+                        ),
                       ),
                       Expanded(
-                        child: Text(e.message,
-                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        child: Text(
+                          e.message,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontSize: 12,
+                          ),
+                        ),
                       ),
                     ],
                   ),

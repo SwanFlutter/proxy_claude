@@ -5,6 +5,7 @@ import '../core/free_model_filter.dart';
 import '../core/utils.dart';
 import '../models/model_info.dart';
 import '../models/provider_config.dart';
+import 'upstream_api_adapter.dart';
 
 class ModelsOutcome {
   final List<ModelInfo> models;
@@ -29,9 +30,21 @@ class UpstreamClient {
     final h = <String, String>{...p.extraHeaders};
     if (json) h['content-type'] = 'application/json';
     h['accept'] = 'application/json';
-    if (p.apiKey.isNotEmpty) h['authorization'] = 'Bearer ${p.apiKey}';
+    if (p.apiType == ProviderApi.anthropicMessages) {
+      if (p.apiKey.isNotEmpty && !_hasHeader(h, 'x-api-key')) {
+        h['x-api-key'] = p.apiKey;
+      }
+      if (!_hasHeader(h, 'anthropic-version')) {
+        h['anthropic-version'] = '2023-06-01';
+      }
+    } else if (p.apiKey.isNotEmpty && !_hasHeader(h, 'authorization')) {
+      h['authorization'] = 'Bearer ${p.apiKey}';
+    }
     return h;
   }
+
+  bool _hasHeader(Map<String, String> headers, String name) =>
+      headers.keys.any((key) => key.toLowerCase() == name);
 
   Future<ModelsOutcome> listModels(
     ProviderConfig p, {
@@ -100,6 +113,20 @@ class UpstreamClient {
           item['input_token_limit'] ??
           item['contextWindow'];
 
+      // Release date (epoch seconds) — OpenRouter / OpenAI style. Used by the
+      // auto router to prefer the newer generation among equally strong models.
+      final createdRaw = item['created'] ?? item['created_at'];
+      int? created;
+      if (createdRaw is num) {
+        created = createdRaw.toInt();
+      } else if (createdRaw is String) {
+        created = int.tryParse(createdRaw.split('.').first);
+        final parsedDate = DateTime.tryParse(createdRaw);
+        if (created == null && parsedDate != null) {
+          created = parsedDate.millisecondsSinceEpoch ~/ 1000;
+        }
+      }
+
       out.add(ModelInfo(
         id: id,
         providerId: p.id,
@@ -115,6 +142,7 @@ class UpstreamClient {
           assumeProviderFree: p.assumeAllFree,
         ),
         ownedBy: item['owned_by']?.toString(),
+        created: created,
         lastSeen: now,
       ));
     }
@@ -132,16 +160,65 @@ class UpstreamClient {
     http.Client? client,
     Duration timeout = const Duration(seconds: 90),
   }) async {
-    final url = joinUrl(p.baseUrl, p.chatPath);
+    final path = p.chatPath.trim().isEmpty ||
+            (p.apiType != ProviderApi.openAiCompatible &&
+                p.chatPath.trim() == ProviderApi.openAiCompatible.defaultChatPath)
+        ? p.apiType.defaultChatPath
+        : p.chatPath;
+    final url = joinUrl(p.baseUrl, path);
+    final requestHeaders = _headers(p, json: true);
+    if (body['stream'] == true) {
+      requestHeaders.removeWhere((name, _) => name.toLowerCase() == 'accept');
+      requestHeaders['accept'] = 'text/event-stream';
+    }
     final req = http.Request('POST', Uri.parse(url))
-      ..headers.addAll(_headers(p, json: true))
-      ..body = jsonEncode({...body, 'model': model});
+      ..headers.addAll(requestHeaders)
+      ..body = jsonEncode(encodeUpstreamRequest(p.apiType, model, body));
     final resp = await (client ?? _client).send(req).timeout(
           timeout,
           onTimeout: () => throw TimeoutException(
               'Upstream did not respond within ${timeout.inSeconds}s'),
         );
-    return resp;
+    if (resp.statusCode < 200 ||
+        resp.statusCode >= 300 ||
+        p.apiType == ProviderApi.openAiCompatible) {
+      return resp;
+    }
+    if (body['stream'] == true) {
+      final headers = Map<String, String>.from(resp.headers)
+        ..remove('content-length')
+        ..remove('content-encoding')
+        ..['content-type'] = 'text/event-stream; charset=utf-8';
+      return http.StreamedResponse(
+        adaptUpstreamStream(p.apiType, model, resp.stream),
+        resp.statusCode,
+        request: resp.request,
+        headers: headers,
+        isRedirect: resp.isRedirect,
+        persistentConnection: resp.persistentConnection,
+        reasonPhrase: resp.reasonPhrase,
+      );
+    }
+
+    final raw = await resp.stream.bytesToString().timeout(timeout);
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Unexpected upstream response payload');
+    }
+    final converted = decodeUpstreamResponse(p.apiType, model, decoded);
+    final headers = Map<String, String>.from(resp.headers)
+      ..remove('content-length')
+      ..remove('content-encoding')
+      ..['content-type'] = 'application/json; charset=utf-8';
+    return http.StreamedResponse(
+      Stream.value(utf8.encode(jsonEncode(converted))),
+      resp.statusCode,
+      request: resp.request,
+      headers: headers,
+      isRedirect: resp.isRedirect,
+      persistentConnection: resp.persistentConnection,
+      reasonPhrase: resp.reasonPhrase,
+    );
   }
 
   static String snippet(String s) => s.length > 300 ? '${s.substring(0, 300)}…' : s;

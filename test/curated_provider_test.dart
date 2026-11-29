@@ -13,6 +13,7 @@ import 'package:proxy_claude/services/upstream_client.dart';
 ProviderConfig _custom({
   bool manualModelsOnly = false,
   bool assumeAllFree = true,
+  bool freeOnly = false,
   List<ManualModel> manual = const [],
 }) =>
     ProviderConfig(
@@ -24,6 +25,7 @@ ProviderConfig _custom({
       chatPath: '/chat/completions',
       enabled: true,
       assumeAllFree: assumeAllFree,
+      freeOnly: freeOnly,
       manualModels: manual,
       manualModelsOnly: manualModelsOnly,
       apiKey: 'k',
@@ -163,6 +165,40 @@ void main() {
     expect(registry.resolveAny('google/gemma-4-31b-it:free')?.isFree, isTrue);
   });
 
+  test('NVIDIA imports free-tier models and excludes priced models', () async {
+    final registry = ModelRegistry(logs(), cacheDir: Directory.systemTemp.path);
+    final client = MockClient((req) async => http.Response(
+          jsonEncode({
+            'data': [
+              {'id': 'mistralai/mistral-large-4-1t-a52b'},
+              {
+                'id': 'vendor/paid-model',
+                'pricing': {'prompt': '0.00001', 'completion': '0.00002'},
+              },
+            ],
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        ));
+    final nvidia = ProviderConfig.defaultFor(ProviderPreset.nvidia).copyWith(
+      enabled: true,
+      apiKey: 'nvidia-key',
+    );
+
+    final report = await registry.syncAll(
+      [nvidia],
+      upstream: UpstreamClient(client),
+      persist: false,
+    );
+
+    expect(report.entries.single.modelCount, 1);
+    expect(
+      registry.resolveAny('mistralai/mistral-large-4-1t-a52b')?.isFree,
+      isTrue,
+    );
+    expect(registry.resolveAny('vendor/paid-model'), isNull);
+  });
+
   test('the skipped paid models are reported in the sync log', () async {
     final log = LogService();
     final registry = ModelRegistry(log, cacheDir: Directory.systemTemp.path);
@@ -249,6 +285,57 @@ void main() {
 
     expect(catalogue.calls, 1);
     expect(report.entries.single.modelCount, 23);
+  });
+
+  group('freeOnly (the Free switch on a custom provider)', () {
+    final listing = MockClient((req) async => http.Response(
+          jsonEncode({
+            'data': [
+              {'id': 'paid-model', 'pricing': {'prompt': '0.001', 'completion': '0.002'}},
+              {'id': 'free-a', 'pricing': {'prompt': '0', 'completion': '0'}},
+              {'id': 'free-b:free'},
+            ]
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        ));
+
+    test('freeOnly registers only the free models, like the built-in presets',
+        () async {
+      final registry = ModelRegistry(logs(), cacheDir: Directory.systemTemp.path);
+      final report = await registry.syncAll(
+        [_custom(freeOnly: true)],
+        upstream: UpstreamClient(listing),
+        persist: false,
+      );
+      expect(report.entries.single.modelCount, 2);
+      expect(registry.resolveAny('paid-model'), isNull);
+      expect(registry.resolveAny('free-a'), isNotNull);
+      expect(registry.resolveAny('free-b:free'), isNotNull);
+    });
+
+    test('without freeOnly a custom provider keeps its paid models', () async {
+      final registry = ModelRegistry(logs(), cacheDir: Directory.systemTemp.path);
+      final report = await registry.syncAll(
+        [_custom(freeOnly: false)],
+        upstream: UpstreamClient(listing),
+        persist: false,
+      );
+      expect(report.entries.single.modelCount, 3);
+      expect(registry.resolveAny('paid-model'), isNotNull);
+    });
+
+    test('the flag survives a json round-trip and drives registersFreeOnly', () {
+      final p = _custom(freeOnly: true);
+      final back = ProviderConfig.fromJson(p.toJson());
+      expect(back.freeOnly, isTrue);
+      expect(back.registersFreeOnly, isTrue);
+      expect(_custom().registersFreeOnly, isFalse);
+      // Legacy record without the field → off.
+      expect(ProviderConfig.fromJson(p.toJson()..remove('freeOnly')).freeOnly, isFalse);
+      // Presets are always free-only regardless of the flag.
+      expect(ProviderConfig.defaultFor(ProviderPreset.openRouter).registersFreeOnly, isTrue);
+    });
   });
 
   group('manualModelsOnly persistence', () {

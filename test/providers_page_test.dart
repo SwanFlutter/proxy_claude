@@ -1,9 +1,14 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import 'package:proxy_claude/models/provider_config.dart';
 import 'package:proxy_claude/services/settings_service.dart';
+import 'package:proxy_claude/services/upstream_client.dart';
 import 'package:proxy_claude/state/controllers.dart';
 import 'package:proxy_claude/ui/pages/providers_page.dart';
 
@@ -15,12 +20,16 @@ class _StubSync extends SyncController {
   SyncState build() => _state;
 }
 
-Widget makePage({List<ProviderConfig> providers = const []}) {
+Widget makePage(
+    {List<ProviderConfig> providers = const [], http.Client? upstream}) {
   final svc = SettingsService()..providers = providers;
   return ProviderScope(
     overrides: [
       settingsServiceProvider.overrideWithValue(svc),
       syncControllerProvider.overrideWith(() => _StubSync(const SyncState.initial())),
+      if (upstream != null)
+        upstreamClientProvider
+            .overrideWithValue(UpstreamClient(upstream)),
     ],
     child: const MaterialApp(home: Scaffold(body: ProvidersPage())),
   );
@@ -44,6 +53,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('DeepSeek'), findsOneWidget);
+    expect(find.text('NVIDIA'), findsOneWidget);
     expect(find.text('Custom Provider'), findsOneWidget);
     expect(find.text('FREE TIER'), findsWidgets);
   });
@@ -121,6 +131,13 @@ void main() {
     expect(find.text('Display name'), findsOneWidget);
     expect(find.text('Provider API'), findsOneWidget);
     expect(find.text('OpenAI Compatible'), findsOneWidget);
+    await tester.tap(find.byType(DropdownButtonFormField<ProviderApi>));
+    await tester.pumpAndSettle();
+    expect(find.text('OpenAI Responses'), findsOneWidget);
+    expect(find.text('Anthropic Messages'), findsOneWidget);
+    await tester.tap(find.text('Anthropic Messages'));
+    await tester.pumpAndSettle();
+    expect(find.text('Anthropic Messages'), findsOneWidget);
     expect(find.text('Base URL'), findsOneWidget);
     // 'API key' matches the field label and the field's hint text.
     expect(find.text('API key'), findsNWidgets(2));
@@ -128,8 +145,88 @@ void main() {
         findsOneWidget);
     expect(find.text('Models'), findsOneWidget);
     expect(find.text('Fetch models'), findsOneWidget);
+    expect(find.text('Free'), findsOneWidget, reason: 'the Free switch');
     expect(find.text('ID'), findsOneWidget);
     expect(find.text('Name'), findsOneWidget);
     expect(find.text('Add model'), findsOneWidget);
+  });
+
+  testWidgets('custom provider: the Free switch keeps only the free models',
+      (tester) async {
+    // 3 models in the catalogue: one priced, two free (zero pricing / :free).
+    final upstream = MockClient((req) async {
+      if (req.url.path.endsWith('/models')) {
+        return http.Response(
+          jsonEncode({
+            'data': [
+              {
+                'id': 'paid-model',
+                'pricing': {'prompt': '0.001', 'completion': '0.002'},
+              },
+              {
+                'id': 'free-a',
+                'name': 'Free A',
+                'pricing': {'prompt': '0', 'completion': '0'},
+              },
+              {'id': 'free-b:free'},
+            ]
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }
+      return http.Response('{}', 200);
+    });
+    await tester.pumpWidget(makePage(upstream: upstream));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Show more providers'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Custom Provider'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect').last);
+    await tester.pumpAndSettle();
+
+    final freeSwitch = find.byKey(const ValueKey('free-only'));
+    expect(tester.widget<FilterChip>(freeSwitch).selected, isFalse);
+
+    await tester.enterText(
+        find.widgetWithText(TextField, 'https://api.myprovider.com/v1'),
+        'https://api.myprovider.com/v1');
+    await tester.ensureVisible(freeSwitch);
+    await tester.pumpAndSettle();
+
+    // Toggling Free on without a prior fetch fetches, then filters.
+    await tester.tap(freeSwitch);
+    // The listing arrives asynchronously: give the mock a moment before settling.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<FilterChip>(freeSwitch).selected, isTrue);
+    expect(find.textContaining('2 free model(s) selected — of 3 fetched'),
+        findsOneWidget);
+    expect(find.text('free-a'), findsOneWidget);
+    expect(find.text('Free A'), findsOneWidget, reason: 'display name kept');
+    expect(find.text('free-b:free'), findsOneWidget);
+    expect(find.text('paid-model'), findsNothing);
+
+    // Fetch again while Free is on → still only the free ones.
+    await tester.ensureVisible(find.text('Fetch models'));
+    await tester.tap(find.text('Fetch models'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(find.text('free-a'), findsOneWidget);
+    expect(find.text('paid-model'), findsNothing);
+
+    // Switching Free off only clears the flag; the table is left alone.
+    await tester.ensureVisible(freeSwitch);
+    await tester.tap(freeSwitch);
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilterChip>(freeSwitch).selected, isFalse);
+    expect(find.text('free-a'), findsOneWidget);
+
+    expect(tester.takeException(), isNull);
   });
 }

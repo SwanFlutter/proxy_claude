@@ -47,11 +47,20 @@ void main() {
       );
     });
 
-    test('provider-level free tier flag overrides everything', () {
+    test('provider free tier applies when no positive price is provided', () {
       expect(
         FreeModelFilter.isFree(
             modelId: 'gemini-2.0-flash', assumeProviderFree: true),
         isTrue,
+      );
+      expect(
+        FreeModelFilter.isFree(
+          modelId: 'gemini-2.0-flash',
+          promptPrice: 0.000001,
+          completionPrice: 0.000002,
+          assumeProviderFree: true,
+        ),
+        isFalse,
       );
       expect(FreeModelFilter.isFree(modelId: 'gemini-2.0-flash'), isFalse);
     });
@@ -62,6 +71,26 @@ void main() {
   });
 
   group('UpstreamClient.parseModels', () {
+    test('NVIDIA free tier imports unpriced models but rejects priced ones', () {
+      final nvidia = ProviderConfig.defaultFor(ProviderPreset.nvidia);
+      final models = UpstreamClient.parseModels(nvidia, {
+        'data': [
+          {'id': 'mistralai/mistral-large-4-1t-a52b'},
+          {
+            'id': 'vendor/paid-model',
+            'pricing': {'prompt': '0.00001', 'completion': '0.00002'},
+          },
+        ],
+      });
+
+      expect(nvidia.id, 'nvidia');
+      expect(nvidia.baseUrl, 'https://integrate.api.nvidia.com/v1');
+      expect(nvidia.assumeAllFree, isTrue);
+      expect(models.first.id, 'mistralai/mistral-large-4-1t-a52b');
+      expect(models.first.isFree, isTrue);
+      expect(models.last.isFree, isFalse);
+    });
+
     test('parses OpenAI-style payload with OpenRouter pricing', () {
       final p = ProviderConfig.defaultFor(ProviderPreset.openRouter,
           id: 'openrouter');

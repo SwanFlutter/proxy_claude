@@ -121,4 +121,14 @@ class SettingsService {
     localApiKey = generateApiKey();
     await _prefs.setString(_localKeyEntry, _obfuscate(localApiKey));
   }
+
+  /// Use a key the user typed (anything they want to hand to clients / Claude
+  /// Code). Returns false for blank keys.
+  Future<bool> setLocalApiKey(String key) async {
+    final k = key.trim();
+    if (k.isEmpty) return false;
+    localApiKey = k;
+    await _prefs.setString(_localKeyEntry, _obfuscate(k));
+    return true;
+  }
 }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/utils.dart';
+import '../../models/model_info.dart';
 import '../../models/provider_config.dart';
 import '../../state/controllers.dart';
 import '../widgets/common.dart';
@@ -95,6 +96,13 @@ const List<_CatalogEntry> _more = [
     description: 'Inference providers router with one token',
     tag: null,
     keyUrl: 'huggingface.co/settings/tokens',
+  ),
+  (
+    preset: ProviderPreset.nvidia,
+    icon: Icons.memory,
+    description: 'NVIDIA NIM models with a free API tier',
+    tag: 'FREE TIER',
+    keyUrl: 'build.nvidia.com',
   ),
   (
     preset: ProviderPreset.custom,
@@ -1124,7 +1132,7 @@ class _CustomProviderDialog extends ConsumerStatefulWidget {
 
 class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
   static final _idPattern = RegExp(r'^[a-z0-9_-]+$');
-  static const _maxRows = 100;
+  static const _maxRows = 200;
 
   late final TextEditingController _idCtrl;
   late final TextEditingController _nameCtrl;
@@ -1133,14 +1141,20 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
   late final TextEditingController _modelsPathCtrl;
   late final TextEditingController _chatPathCtrl;
   late final TextEditingController _headersCtrl;
+  ProviderApi _apiType = ProviderApi.openAiCompatible;
   bool _assumeFree = false;
   bool _manualOnly = false;
+  bool _freeOnly = false;
   final List<_ModelRowCtl> _rows = [];
 
   bool _fetching = false;
   String? _fetchError;
   int? _fetchCount;
   int? _fetchFree;
+
+  /// Last `/models` listing, kept so the *Free* toggle can re-filter the table
+  /// (and a second toggle-on) without another request.
+  List<ModelInfo> _fetched = const [];
 
   bool get _isManage => widget.existing != null;
 
@@ -1154,6 +1168,7 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
         text: (e == null || e.name == defaults.name) ? '' : e.name);
     _urlCtrl = TextEditingController(text: e?.baseUrl ?? '');
     _keyCtrl = TextEditingController(text: e?.apiKey ?? '');
+    _apiType = e?.apiType ?? ProviderApi.openAiCompatible;
     _modelsPathCtrl =
         TextEditingController(text: e?.modelsPath ?? defaults.modelsPath);
     _chatPathCtrl =
@@ -1163,6 +1178,7 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
     _assumeFree = e?.assumeAllFree ?? false;
     // A provider that already has a hand-written list stays curated.
     _manualOnly = e?.manualModelsOnly ?? (e?.manualModels.isNotEmpty ?? false);
+    _freeOnly = e?.freeOnly ?? false;
     for (final m in e?.manualModels ?? const <ManualModel>[]) {
       _rows.add(_ModelRowCtl(m.id, m.name));
     }
@@ -1190,6 +1206,7 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
     final name = _nameCtrl.text.trim();
     return base.copyWith(
       name: name.isEmpty ? base.name : name,
+      apiType: _apiType,
       baseUrl: _urlCtrl.text.trim(),
       modelsPath: _modelsPathCtrl.text.trim(),
       chatPath: _chatPathCtrl.text.trim(),
@@ -1199,6 +1216,7 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
       enabled: widget.existing?.enabled ?? true,
       assumeAllFree: _assumeFree,
       manualModelsOnly: _manualOnly,
+      freeOnly: _freeOnly,
       manualModels: _rows
           .map((r) =>
               ManualModel(id: r.id.text.trim(), name: r.name.text.trim()))
@@ -1231,8 +1249,14 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
         _fetchError = outcome.error;
         return;
       }
+      _fetched = outcome.models;
       _fetchCount = outcome.models.length;
       _fetchFree = outcome.models.where((m) => m.isFree).length;
+      if (_freeOnly) {
+        // *Free* is on: the table becomes exactly the currently-free models.
+        _applyFreeFilter();
+        return;
+      }
       final existingIds = _rows.map((r) => r.id.text.trim()).toSet();
       for (final m in outcome.models) {
         if (existingIds.contains(m.id)) continue;
@@ -1240,6 +1264,59 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
         _rows.add(_ModelRowCtl(m.id, m.displayName ?? ''));
       }
     });
+    if (_freeOnly && _fetched.isNotEmpty) _noticeTruncation(_fetchFree ?? 0);
+  }
+
+  /// *Free* switch: keep only the models the provider currently prices at
+  /// zero. Saved on the provider (`freeOnly`), so every later sync registers
+  /// free models only — and new free ones keep arriving automatically.
+  Future<void> _toggleFreeOnly(bool on) async {
+    if (!on) {
+      setState(() => _freeOnly = false);
+      return;
+    }
+    setState(() => _freeOnly = true);
+    if (_fetched.isEmpty) {
+      // Nothing fetched yet in this dialog: fetch, then filter.
+      await _fetchModels();
+      if (!mounted) return;
+      if (_fetched.isEmpty) {
+        // Fetch failed — do not leave the switch on with nothing selected.
+        setState(() => _freeOnly = false);
+      }
+      return;
+    }
+    setState(_applyFreeFilter);
+    _noticeTruncation(_fetchFree ?? 0);
+  }
+
+  /// Replaces the table with the free part of [_fetched]; display names the
+  /// user already typed for a surviving row are kept. Returns how many free
+  /// models the listing had (may exceed [_maxRows]).
+  int _applyFreeFilter() {
+    final free = _fetched.where((m) => m.isFree).toList();
+    final typedNames = {
+      for (final r in _rows)
+        if (r.id.text.trim().isNotEmpty) r.id.text.trim(): r.name.text.trim(),
+    };
+    for (final r in _rows) {
+      r.dispose();
+    }
+    _rows.clear();
+    for (final m in free) {
+      if (_rows.length >= _maxRows) break;
+      final typed = typedNames[m.id];
+      _rows.add(_ModelRowCtl(
+          m.id, (typed != null && typed.isNotEmpty) ? typed : (m.displayName ?? '')));
+    }
+    return free.length;
+  }
+
+  void _noticeTruncation(int total) {
+    if (total > _maxRows && mounted) {
+      showSnack(context,
+          '$total free models found — only the first $_maxRows fit in the table.');
+    }
   }
 
   /// Derives a valid provider id from a display name ("My AI Provider" →
@@ -1349,8 +1426,8 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                'Configure an OpenAI-compatible provider with its own base '
-                'URL, key, and model list.',
+                'Configure a provider with its API type, base URL, key, and '
+                'model list.',
                 style: theme.textTheme.bodySmall
                     ?.copyWith(color: theme.colorScheme.outline),
               ),
@@ -1381,13 +1458,19 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
               ),
               const SizedBox(height: 12),
               const _FieldLabel('Provider API'),
-              DropdownButtonFormField<String>(
-                initialValue: 'openai',
-                items: const [
-                  DropdownMenuItem(
-                      value: 'openai', child: Text('OpenAI Compatible')),
+              DropdownButtonFormField<ProviderApi>(
+                initialValue: _apiType,
+                items: [
+                  for (final api in ProviderApi.values)
+                    DropdownMenuItem(value: api, child: Text(api.label)),
                 ],
-                onChanged: (_) {},
+                onChanged: (api) {
+                  if (api == null || api == _apiType) return;
+                  if (_chatPathCtrl.text.trim() == _apiType.defaultChatPath) {
+                    _chatPathCtrl.text = api.defaultChatPath;
+                  }
+                  setState(() => _apiType = api);
+                },
                 decoration: const InputDecoration(
                   border: OutlineInputBorder(),
                   isDense: true,
@@ -1433,6 +1516,22 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
                           child: CircularProgressIndicator(strokeWidth: 2))
                       : const Icon(Icons.subdirectory_arrow_right, size: 15),
                   label: const Text('Fetch models'),
+                ),
+                const SizedBox(width: 8),
+                Tooltip(
+                  message: _freeOnly
+                      ? 'Only the models this provider currently offers for free '
+                          'are imported (new free ones are added automatically).'
+                      : 'Keep only the currently free models',
+                  child: FilterChip(
+                    key: const ValueKey('free-only'),
+                    label: const Text('Free'),
+                    avatar: const Icon(Icons.bolt, size: 15),
+                    showCheckmark: true,
+                    visualDensity: VisualDensity.compact,
+                    selected: _freeOnly,
+                    onSelected: _fetching ? null : _toggleFreeOnly,
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -1565,8 +1664,12 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
               ?.copyWith(color: theme.colorScheme.error));
     }
     if (_fetchCount != null) {
-      return Text('✓ $_fetchCount models fetched ($_fetchFree free)',
-          style: theme.textTheme.bodySmall?.copyWith(color: Colors.green));
+      return Text(
+        _freeOnly
+            ? '✓ $_fetchFree free model(s) selected — of $_fetchCount fetched'
+            : '✓ $_fetchCount models fetched ($_fetchFree free)',
+        style: theme.textTheme.bodySmall?.copyWith(color: Colors.green),
+      );
     }
     return const SizedBox.shrink();
   }
@@ -1642,8 +1745,9 @@ class _ModelTable extends StatelessWidget {
                 ? Padding(
                     padding: const EdgeInsets.symmetric(vertical: 10),
                     child: Text(
-                      'No models yet — use “Fetch models”, or add rows '
-                      'manually for providers without a /models endpoint.',
+                      'No models yet — use “Fetch models” or the Free switch, '
+                      'or add rows manually for providers without a /models '
+                      'endpoint.',
                       style: theme.textTheme.bodySmall
                           ?.copyWith(color: theme.colorScheme.outline),
                     ),

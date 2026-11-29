@@ -1,14 +1,18 @@
 // tray_manager 0.8.x deprecated its classic API (see import below) — the
 // deprecation infos are expected here until a native-API migration.
-// ignore_for_file: deprecated_member_use
+// ignore_for_file: unnecessary_import, deprecated_member_use
 
+import 'dart:async';
 import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 // The classic API used here is provided by the documented legacy bridge.
 import 'package:tray_manager/legacy.dart';
+import 'package:window_manager/legacy.dart';
 import 'package:window_manager/window_manager.dart';
+
 import 'core/utils.dart';
 import 'models/log_entry.dart';
 import 'state/controllers.dart';
@@ -77,6 +81,11 @@ class _ProxyHubAppState extends ConsumerState<ProxyHubApp>
       await container.read(proxyControllerProvider.notifier).start();
       if (!mounted) return;
     }
+    if (settings.startTunnelOnLaunch) {
+      // Background: a quick tunnel needs a few seconds for its https URL, and
+      // Claude Code's settings.json is rewritten when it arrives.
+      unawaited(container.read(tunnelControllerProvider.notifier).connect());
+    }
     container.read(syncControllerProvider.notifier).startAuto();
     await container.read(syncControllerProvider.notifier).syncNow();
     if (!mounted) return;
@@ -98,13 +107,18 @@ class _ProxyHubAppState extends ConsumerState<ProxyHubApp>
         await trayManager.setIcon(iconPath);
       }
       await trayManager.setToolTip('LLM Proxy Hub');
-      await trayManager.setContextMenu(Menu(items: [
-        MenuItem(key: 'show', label: 'Show window'),
-        MenuItem(key: 'exit', label: 'Exit'),
-      ]));
+      await trayManager.setContextMenu(
+        Menu(
+          items: [
+            MenuItem(key: 'show', label: 'Show window'),
+            MenuItem(key: 'exit', label: 'Exit'),
+          ],
+        ),
+      );
     } catch (e) {
-      container.read(logServiceProvider).warn(
-          LogCategory.system, 'Tray unavailable: $e');
+      container
+          .read(logServiceProvider)
+          .warn(LogCategory.system, 'Tray unavailable: $e');
     }
   }
 
@@ -142,7 +156,9 @@ class _ProxyHubAppState extends ConsumerState<ProxyHubApp>
         windowManager.focus();
         break;
       case 'exit':
-        windowManager.setPreventClose(false).then((_) => windowManager.destroy());
+        windowManager
+            .setPreventClose(false)
+            .then((_) => windowManager.destroy());
         break;
     }
   }
