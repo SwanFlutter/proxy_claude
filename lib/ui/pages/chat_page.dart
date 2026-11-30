@@ -123,6 +123,7 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                       DropdownMenuItem(
                         value: p.id,
                         child: Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
                             Icon(
                               p.enabled
@@ -134,7 +135,12 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                                   : Colors.grey,
                             ),
                             const SizedBox(width: 6),
-                            Expanded(child: Text(p.name, overflow: TextOverflow.ellipsis)),
+                            Flexible(
+                              child: Text(
+                                p.name,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
                           ],
                         ),
                       ),
