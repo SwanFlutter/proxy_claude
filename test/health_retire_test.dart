@@ -104,6 +104,29 @@ void main() {
           reason: 'a misconfigured custom path must not retire the catalogue');
     });
 
+    test('a model that cannot be served is retried, not passed through', () {
+      expect(
+          c(
+              400,
+              '{"error":{"code":"no_available_channel","message":"The model '
+              'lfm-2.5-2.6b-free cannot be served at the moment."}}'),
+          FailureKind.transient);
+      expect(c(400, 'Model temporarily unavailable, try again later'),
+          FailureKind.transient);
+    });
+
+    test('an explicit account limit is account-wide, even on 429', () {
+      expect(
+          c(
+              429,
+              'Sorry, to prevent abuse of free resources, accounts that have '
+              'not been recharged can only try 10 times. You can increase the '
+              'free quota after recharging; https://console.aihubmix.com/topup'),
+          FailureKind.accountLimit);
+      expect(c(429, 'Rate limit exceeded: free-models-per-day'),
+          FailureKind.transient);
+    });
+
     test('retryability follows the kind', () {
       expect(FailureKind.badRequest.retryable, isFalse);
       for (final k in FailureKind.values.where((k) => k != FailureKind.badRequest)) {
@@ -179,7 +202,8 @@ void main() {
     });
 
     test('transient failures cool a model down but never remove it', () {
-      final t0 = DateTime(2026, 11, 29, 12);
+      // routable() reads the real clock, so the streak must start now.
+      final t0 = DateTime.now();
       registry.recordTransientFailure('p1|old:free', 'HTTP 429', now: t0);
       expect(registry.isCoolingDown('p1|old:free', now: t0), isFalse,
           reason: 'one hiccup is not a pattern');
@@ -454,11 +478,12 @@ void main() {
         bodyTimeout: const Duration(seconds: 5),
       );
       expect(out.statusCode, 502, reason: 'every candidate hit the account limit');
-      expect(out.attempts, 2);
+      expect(out.attempts, 1,
+          reason: 'the sibling is on the same limited account and is skipped');
       expect(registry.count, 2);
       expect(registry.retiredCount, 0);
       final warnings = logs.entries.where((e) => e.message.contains('account limit')).length;
-      expect(warnings, 1, reason: 'both attempts hit the same provider — one warning');
+      expect(warnings, 1, reason: 'the provider is warned once for the request');
     });
 
     test('repeated 5xx cool the model down and auto skips it afterwards', () async {

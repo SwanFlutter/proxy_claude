@@ -96,6 +96,34 @@ void main() {
           models: models, providers: [p1, p2], requestedModel: 'm0');
       expect(chain.length, lessThanOrEqualTo(6));
     });
+
+    test('every enabled provider keeps a fallback beyond the candidate cap', () {
+      final providers = [
+        for (var i = 1; i <= 8; i++)
+          ProviderConfig(
+            id: 'p$i',
+            name: 'P$i',
+            preset: ProviderPreset.custom,
+            baseUrl: 'http://upstream$i/v1',
+            modelsPath: '/models',
+            chatPath: '/chat/completions',
+            enabled: true,
+            assumeAllFree: false,
+            apiKey: 'k$i',
+          ),
+      ];
+      final models = [for (var i = 1; i <= 8; i++) _m('m$i', 'p$i', 'P$i')];
+      final chain = buildChain(
+        models: models,
+        providers: providers,
+        requestedModel: 'm1',
+        maxCandidates: 4,
+      ).chain;
+      expect(chain.length, 8,
+          reason: 'one candidate per provider even when the cap is smaller');
+      expect(chain.map((c) => c.provider.id).toSet(),
+          {for (var i = 1; i <= 8; i++) 'p$i'});
+    });
   });
 
   group('ChatProxyCore failover', () {
@@ -104,6 +132,7 @@ void main() {
     late List<String> seenModels;
     late List<String> seenAuth;
     var m1Status = 500;
+    var m1Body = '{"error":"upstream1 down"}';
     var m2Status = 429;
     var m3Status = 200;
 
@@ -126,6 +155,7 @@ void main() {
       seenModels = [];
       seenAuth = [];
       m1Status = 500;
+      m1Body = '{"error":"upstream1 down"}';
       m2Status = 429;
       m3Status = 200;
     });
@@ -137,7 +167,7 @@ void main() {
         seenModels.add(body['model'] as String);
         seenAuth.add(req.headers['authorization'] ?? '');
         return switch (body['model']) {
-          'm1' => _resp(m1Status, body: '{"error":"upstream1 down"}'),
+          'm1' => _resp(m1Status, body: m1Body),
           'm2' => _resp(m2Status, body: '{"error":"rate limited"}'),
           'm3' => _resp(m3Status,
               body: jsonEncode({'id': 'ok', 'model': 'm3', 'choices': []})),
@@ -189,6 +219,38 @@ void main() {
       expect(out.attempts, 1);
       expect(seenModels, ['m1'],
           reason: 'a malformed request must not be retried elsewhere');
+    });
+
+    test('a model-level 400 (no available channel) fails over', () async {
+      m1Status = 400;
+      m1Body = '{"error":{"code":"no_available_channel","message":'
+          '"The model m1 cannot be served at the moment."}}';
+      final core = makeCore(client: mockClient());
+      final out = await core.chat(
+        {'model': 'm1', 'stream': false},
+        connectTimeout: const Duration(seconds: 5),
+        bodyTimeout: const Duration(seconds: 5),
+      );
+      expect(out.statusCode, 200);
+      expect(seenModels, ['m1', 'm2', 'm3']);
+    });
+
+    test('account-level errors skip the provider\'s remaining models',
+        () async {
+      m1Status = 403;
+      m1Body = '{"error":{"message":"insufficient_quota: this account is out '
+          'of credits"}}';
+      final core = makeCore(client: mockClient());
+      final out = await core.chat(
+        {'model': 'm1', 'stream': false},
+        connectTimeout: const Duration(seconds: 5),
+        bodyTimeout: const Duration(seconds: 5),
+      );
+      expect(out.statusCode, 200);
+      expect(out.providerId, 'p2');
+      expect(seenModels, ['m1', 'm3'],
+          reason: 'm2 is on the same limited provider and must be skipped');
+      expect(out.attempts, 2);
     });
 
     test('all attempts failing → 502 with attempt log', () async {

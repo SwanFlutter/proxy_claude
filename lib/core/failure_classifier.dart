@@ -75,6 +75,16 @@ class FailureClassifier {
     caseSensitive: false,
   );
 
+  /// This particular model cannot be served right now (gateway channel down,
+  /// model overloaded). Unlike a malformed request it is worth failing over —
+  /// e.g. aihubmix answers HTTP 400 `no_available_channel` for a dead model.
+  static final RegExp _modelUnavailableWording = RegExp(
+    r'no_?available[ _-]?channel|cannot be served|unable to serve|'
+    r'(model|channel|upstream).{0,40}(unavailable|not available|'
+    r'not currently available)|temporarily unavailable',
+    caseSensitive: false,
+  );
+
   /// Same wording the failover core already treats as a model-specific 400.
   static final RegExp _contextOverflow = RegExp(
     r'context (length|window)|maximum context|too (many|long) (tokens|prompt)|'
@@ -120,16 +130,19 @@ class FailureClassifier {
       if (_contextOverflow.hasMatch(lower)) return FailureKind.transient;
       if (_accountWording.hasMatch(lower)) return FailureKind.accountLimit;
       if (_notFreeWording.hasMatch(lower)) return FailureKind.notFree;
+      if (_modelUnavailableWording.hasMatch(lower)) {
+        return FailureKind.transient;
+      }
       return FailureKind.badRequest;
     }
 
     if (status == 429) {
       // Daily / per-minute free limits reset on their own — cool down, never
       // retire. Only an explicit "free tier ended" counts as not free any more.
-      if (_notFreeWording.hasMatch(lower) &&
-          !_accountWording.hasMatch(lower)) {
-        return FailureKind.notFree;
-      }
+      // An explicit account/billing limit applies to every model of that
+      // account, so the failover chain can skip the provider's siblings.
+      if (_accountWording.hasMatch(lower)) return FailureKind.accountLimit;
+      if (_notFreeWording.hasMatch(lower)) return FailureKind.notFree;
       return FailureKind.transient;
     }
 

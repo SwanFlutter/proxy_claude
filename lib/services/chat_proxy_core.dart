@@ -144,9 +144,9 @@ ChainResult buildChain({
   }
 
   var cap = maxCandidates;
-  void push(ProviderConfig p, ModelInfo m) {
+  void push(ProviderConfig p, ModelInfo m, {bool force = false}) {
     if (seen.contains(m.key)) return;
-    if (chain.length >= cap) return;
+    if (!force && chain.length >= cap) return;
     seen.add(m.key);
     chain.add(FailoverCandidate(p, m));
   }
@@ -305,15 +305,16 @@ ChainResult buildChain({
     push(defaultProv, defaultInfo);
   }
 
-  // Cross-provider fallbacks (prefer free models).
+  // One fallback per remaining enabled provider, regardless of the candidate
+  // cap: a request must not fail only because the first few providers' free
+  // quotas are exhausted. (The cap keeps the *same-provider* fan-out small.)
   for (final p in providers) {
-    if (chain.length >= maxCandidates) break;
     if (primary != null && p.id == primary.providerId) continue;
     final own = models
         .where((m) => m.providerId == p.id && !skipped(m))
         .toList()
       ..sort(freeFirst);
-    if (own.isNotEmpty) push(p, own.first);
+    if (own.isNotEmpty) push(p, own.first, force: true);
   }
 
   return ChainResult(chain: chain);
@@ -474,11 +475,18 @@ class ChatProxyCore {
     }
 
     final attemptLines = <String>[];
+    // After an account-level limit or a rejected key, every other model of that
+    // provider answers the same way — leave them for another request and move
+    // on to the next provider instead of burning its limited quota.
+    final blockedProviders = <String>{};
+    var attempted = 0;
     var lastStatus = 0;
     String? lastSnippet;
 
     for (var i = 0; i < chain.length; i++) {
       final cand = chain[i];
+      if (blockedProviders.contains(cand.provider.id)) continue;
+      attempted++;
       final sw = Stopwatch()..start();
       http.StreamedResponse resp;
       try {
@@ -531,7 +539,7 @@ class ChatProxyCore {
             headers: _proxyHeaders(cand, i + 1, auto),
             providerId: cand.provider.id,
             modelId: cand.model.id,
-            attempts: i + 1,
+            attempts: attempted,
             attemptLog: attemptLines,
           );
         }
@@ -552,7 +560,7 @@ class ChatProxyCore {
             headers: _proxyHeaders(cand, i + 1, auto),
             providerId: cand.provider.id,
             modelId: cand.model.id,
-            attempts: i + 1,
+            attempts: attempted,
             attemptLog: attemptLines,
           );
         } on TimeoutException {
@@ -579,7 +587,7 @@ class ChatProxyCore {
         return ChatOutcome.error(
           status,
           'Upstream returned HTTP $status: $lastSnippet',
-          attempts: i + 1,
+          attempts: attempted,
           attemptLog: attemptLines,
           providerId: cand.provider.id,
           modelId: cand.model.id,
@@ -607,9 +615,11 @@ class ChatProxyCore {
         case FailureKind.accountLimit:
           _warnProvider(
               cand.provider, 'account limit / billing — $lastSnippet');
+          blockedProviders.add(cand.provider.id);
         case FailureKind.auth:
           _warnProvider(cand.provider,
               'rejected the API key (HTTP $status) — check the key in Providers');
+          blockedProviders.add(cand.provider.id);
         case FailureKind.transient:
         case FailureKind.badRequest:
           registry.recordTransientFailure(
@@ -619,9 +629,9 @@ class ChatProxyCore {
 
     return ChatOutcome.error(
       502,
-      'All ${chain.length} failover attempt(s) failed.'
+      'All $attempted failover attempt(s) failed.'
       ' Last status: HTTP $lastStatus${lastSnippet != null ? ' — $lastSnippet' : ''}',
-      attempts: chain.length,
+      attempts: attempted,
       attemptLog: attemptLines,
     );
   }
