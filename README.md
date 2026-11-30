@@ -1,5 +1,9 @@
 # LLM Proxy Hub (`proxy_claude`)
 
+
+<img width="1164" height="756" alt="203" src="https://github.com/user-attachments/assets/350a704f-0d8c-4c4b-a36b-db673b4fca16" />
+
+
 A production-ready **Windows desktop app (Flutter)** that runs a **local LLM proxy & model manager**:
 
 - Embedded **REST proxy** (OpenAI-compatible) built with `shelf`/`shelf_router` — no sidecar process, single `.exe`.
