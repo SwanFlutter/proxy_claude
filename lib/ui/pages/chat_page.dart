@@ -72,7 +72,13 @@ class _ChatPageState extends ConsumerState<ChatPage> {
     final allModels =
         ref.watch(modelsStreamProvider).value ?? const <ModelInfo>[];
 
-    _ensureDefaults(providers, allModels);
+    // Defer default selection — modifying a provider inside build() throws.
+    if (!_defaultsApplied) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _ensureDefaults(providers, allModels);
+      });
+    }
 
     // Guard against stale ids — only use a selection if it still exists in
     // the current provider / model lists (a provider may have been deleted or
