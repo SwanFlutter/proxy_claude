@@ -1,7 +1,7 @@
 name: proxy_claude
 description: "LLM Proxy Hub — local LLM proxy & model manager for Windows with Cloudflare Tunnel support."
 publish_to: 'none'
-version: 1.0.0+1
+version: 2.0.0
 
 environment:
   sdk: ^3.13.5
@@ -32,7 +32,12 @@ dependencies:
   # TrayListener, Menu/MenuItem) is provided via package:tray_manager/legacy.dart.
   tray_manager: ^0.9.1
 
-  material_ui: any
+  # Flutter 3.50 decoupled the design libraries: `package:flutter/material.dart`
+  # is deprecated in favour of the standalone `material_ui` package, which is
+  # also what `flutter create` emits now. Pinned so the SDK's bundled material
+  # and this package can never drift into two separate class hierarchies.
+  material_ui: ^1.11.1
+
 dev_dependencies:
   flutter_test:
     sdk: flutter

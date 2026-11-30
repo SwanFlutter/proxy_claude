@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../models/model_info.dart';
@@ -117,7 +117,8 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                     contentPadding:
                         EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   ),
-                  value: providerId,
+                  initialValue: providerId,
+                  enabled: providers.isNotEmpty,
                   items: [
                     for (final p in providers)
                       DropdownMenuItem(
@@ -145,11 +146,9 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                         ),
                       ),
                   ],
-                  onChanged: providers.isEmpty
-                      ? null
-                      : (v) => ref
-                          .read(chatControllerProvider.notifier)
-                          .selectProvider(v),
+                  onChanged: (v) => ref
+                      .read(chatControllerProvider.notifier)
+                      .selectProvider(v),
                 ),
               ),
 
@@ -164,7 +163,8 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                     contentPadding:
                         EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   ),
-                  value: effectiveModelId,
+                  initialValue: effectiveModelId,
+                  enabled: models.isNotEmpty,
                   items: [
                     for (final m in models)
                       DropdownMenuItem(
@@ -175,11 +175,9 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                         ),
                       ),
                   ],
-                  onChanged: models.isEmpty
-                      ? null
-                      : (v) => ref
-                          .read(chatControllerProvider.notifier)
-                          .selectModel(v),
+                  onChanged: (v) => ref
+                      .read(chatControllerProvider.notifier)
+                      .selectModel(v),
                 ),
               ),
 
