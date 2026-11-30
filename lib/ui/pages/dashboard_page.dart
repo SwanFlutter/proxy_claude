@@ -56,101 +56,116 @@ class DashboardPage extends ConsumerWidget {
                 : constraints.maxWidth >= 520
                 ? 2
                 : 1;
-            final rawWidth =
-                (constraints.maxWidth - (gap * (columns - 1))) / columns;
-            final cardWidth = (columns == 4 ? rawWidth.clamp(0, 210) : rawWidth)
-                .toDouble();
-            return Wrap(
-              spacing: gap,
-              runSpacing: gap,
+            final cards = <Widget>[
+              _StatusCard(
+                icon: Icons.dns,
+                label: 'Proxy',
+                value: switch (proxy.status) {
+                  ProxyStatus.stopped => 'Stopped',
+                  ProxyStatus.starting => 'Starting…',
+                  ProxyStatus.running => 'Running',
+                  ProxyStatus.error => 'Error',
+                },
+                subline: proxy.status == ProxyStatus.running
+                    ? 'http://${proxy.host == '0.0.0.0' ? '127.0.0.1' : proxy.host}:${proxy.port}/v1'
+                    : (proxy.error ?? 'Port ${settings.port}'),
+                color: switch (proxy.status) {
+                  ProxyStatus.running => Colors.green,
+                  ProxyStatus.starting => Colors.orange,
+                  ProxyStatus.error => Theme.of(context).colorScheme.error,
+                  ProxyStatus.stopped => Colors.grey,
+                },
+              ),
+              _StatusCard(
+                icon: Icons.cloud_outlined,
+                label: 'Tunnel',
+                value: switch (tunnel.status) {
+                  TunnelStatus.idle || TunnelStatus.stopped => 'Disconnected',
+                  TunnelStatus.downloading => 'Downloading…',
+                  TunnelStatus.starting => 'Connecting…',
+                  TunnelStatus.connected => 'Connected',
+                  TunnelStatus.error => 'Error',
+                },
+                subline:
+                    tunnel.error ??
+                    tunnel.publicUrl ??
+                    switch (settings.tunnelMode) {
+                      TunnelMode.token =>
+                        settings.publicHostname.isEmpty
+                            ? 'Token mode — hostname not set'
+                            : settings.publicHostname,
+                      TunnelMode.quick => 'Quick tunnel',
+                    },
+                color: switch (tunnel.status) {
+                  TunnelStatus.connected => Colors.green,
+                  TunnelStatus.starting ||
+                  TunnelStatus.downloading => Colors.orange,
+                  TunnelStatus.error => Theme.of(context).colorScheme.error,
+                  TunnelStatus.idle || TunnelStatus.stopped => Colors.grey,
+                },
+              ),
+              _StatusCard(
+                icon: Icons.sync,
+                label: 'Model Sync',
+                value: sync.syncing
+                    ? 'Syncing…'
+                    : (sync.lastSummary ?? 'Not synced yet'),
+                subline: sync.lastSyncAt == null
+                    ? (sync.lastError ??
+                          'Auto-sync every ${settings.syncIntervalMinutes} min')
+                    : 'Last: ${TimeOfDay.fromDateTime(sync.lastSyncAt!).format(context)}'
+                          '${sync.nextSyncAt != null ? ' · next ${TimeOfDay.fromDateTime(sync.nextSyncAt!).format(context)}' : ''}',
+                color: sync.syncing
+                    ? Colors.orange
+                    : (sync.lastError != null
+                          ? Theme.of(context).colorScheme.error
+                          : (sync.lastSyncAt != null
+                                ? Colors.green
+                                : Colors.grey)),
+                busy: sync.syncing,
+              ),
+              _StatusCard(
+                icon: Icons.category_outlined,
+                label: 'Providers',
+                value: totalProviders == 0
+                    ? '—'
+                    : '$okProviders/$totalProviders healthy',
+                subline:
+                    '${models.length} models cached · $freeCount free'
+                    '${retiredCount > 0 ? ' · $retiredCount retired' : ''}',
+                color: totalProviders == 0
+                    ? Colors.grey
+                    : (okProviders == totalProviders
+                          ? Colors.green
+                          : (okProviders == 0
+                                ? Theme.of(context).colorScheme.error
+                                : Colors.orange)),
+              ),
+            ];
+
+            Widget row(int start) => IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < columns; i++) ...[
+                    if (i > 0) const SizedBox(width: gap),
+                    Expanded(
+                      child: start + i < cards.length
+                          ? cards[start + i]
+                          : const SizedBox.shrink(),
+                    ),
+                  ],
+                ],
+              ),
+            );
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _StatusCard(
-                  width: cardWidth,
-                  icon: Icons.dns,
-                  label: 'Proxy',
-                  value: switch (proxy.status) {
-                    ProxyStatus.stopped => 'Stopped',
-                    ProxyStatus.starting => 'Starting…',
-                    ProxyStatus.running => 'Running',
-                    ProxyStatus.error => 'Error',
-                  },
-                  subline: proxy.status == ProxyStatus.running
-                      ? 'http://${proxy.host == '0.0.0.0' ? '127.0.0.1' : proxy.host}:${proxy.port}/v1'
-                      : (proxy.error ?? 'Port ${settings.port}'),
-                  color: switch (proxy.status) {
-                    ProxyStatus.running => Colors.green,
-                    ProxyStatus.starting => Colors.orange,
-                    ProxyStatus.error => Theme.of(context).colorScheme.error,
-                    ProxyStatus.stopped => Colors.grey,
-                  },
-                ),
-                _StatusCard(
-                  width: cardWidth,
-                  icon: Icons.cloud_outlined,
-                  label: 'Tunnel',
-                  value: switch (tunnel.status) {
-                    TunnelStatus.idle || TunnelStatus.stopped => 'Disconnected',
-                    TunnelStatus.downloading => 'Downloading…',
-                    TunnelStatus.starting => 'Connecting…',
-                    TunnelStatus.connected => 'Connected',
-                    TunnelStatus.error => 'Error',
-                  },
-                  subline:
-                      tunnel.error ??
-                      tunnel.publicUrl ??
-                      switch (settings.tunnelMode) {
-                        TunnelMode.token =>
-                          settings.publicHostname.isEmpty
-                              ? 'Token mode — hostname not set'
-                              : settings.publicHostname,
-                        TunnelMode.quick => 'Quick tunnel',
-                      },
-                  color: switch (tunnel.status) {
-                    TunnelStatus.connected => Colors.green,
-                    TunnelStatus.starting ||
-                    TunnelStatus.downloading => Colors.orange,
-                    TunnelStatus.error => Theme.of(context).colorScheme.error,
-                    TunnelStatus.idle || TunnelStatus.stopped => Colors.grey,
-                  },
-                ),
-                _StatusCard(
-                  width: cardWidth,
-                  icon: Icons.sync,
-                  label: 'Model Sync',
-                  value: sync.syncing
-                      ? 'Syncing…'
-                      : (sync.lastSummary ?? 'Not synced yet'),
-                  subline: sync.lastSyncAt == null
-                      ? (sync.lastError ??
-                            'Auto-sync every ${settings.syncIntervalMinutes} min')
-                      : 'Last: ${TimeOfDay.fromDateTime(sync.lastSyncAt!).format(context)}'
-                            '${sync.nextSyncAt != null ? ' · next ${TimeOfDay.fromDateTime(sync.nextSyncAt!).format(context)}' : ''}',
-                  color: sync.syncing
-                      ? Colors.orange
-                      : (sync.lastError != null
-                            ? Theme.of(context).colorScheme.error
-                            : (sync.lastSyncAt != null
-                                  ? Colors.green
-                                  : Colors.grey)),
-                  busy: sync.syncing,
-                ),
-                _StatusCard(
-                  width: cardWidth,
-                  icon: Icons.category_outlined,
-                  label: 'Providers',
-                  value: totalProviders == 0
-                      ? '—'
-                      : '$okProviders/$totalProviders healthy',
-                  subline: '${models.length} models cached · $freeCount free'
-                      '${retiredCount > 0 ? ' · $retiredCount retired' : ''}',
-                  color: totalProviders == 0
-                      ? Colors.grey
-                      : (okProviders == totalProviders
-                            ? Colors.green
-                            : (okProviders == 0
-                                  ? Theme.of(context).colorScheme.error
-                                  : Colors.orange)),
-                ),
+                for (var start = 0; start < cards.length; start += columns) ...[
+                  if (start > 0) const SizedBox(height: gap),
+                  row(start),
+                ],
               ],
             );
           },
@@ -172,7 +187,6 @@ class DashboardPage extends ConsumerWidget {
 }
 
 class _StatusCard extends StatelessWidget {
-  final double width;
   final IconData icon;
   final String label;
   final String value;
@@ -181,7 +195,6 @@ class _StatusCard extends StatelessWidget {
   final bool busy;
 
   const _StatusCard({
-    required this.width,
     required this.icon,
     required this.label,
     required this.value,
@@ -193,65 +206,94 @@ class _StatusCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return SizedBox(
-      width: width,
-      child: Card(
-        margin: EdgeInsets.zero,
-        child: Padding(
-          padding: const EdgeInsets.all(10),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Icon(icon, size: 18, color: color),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
+    final textScaler = MediaQuery.textScalerOf(context);
+    final valueStyle = theme.textTheme.titleSmall?.copyWith(
+      fontWeight: FontWeight.w700,
+    );
+    final sublineStyle = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.outline,
+    );
+
+    // Same two-line text blocks in every card, so all four keep an identical
+    // height no matter what they currently contain.
+    double twoLines(
+      TextStyle? style,
+      double fallbackSize,
+      double fallbackLine,
+    ) =>
+        textScaler.scale(style?.fontSize ?? fallbackSize) *
+            (style?.height ?? fallbackLine) *
+            2 +
+        1;
+
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, size: 18, color: color),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
                           label.toUpperCase(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.labelSmall?.copyWith(
                             fontSize: 10,
                             letterSpacing: 0.5,
                             color: theme.colorScheme.outline,
                           ),
                         ),
-                        const Spacer(),
-                        if (busy)
-                          const SizedBox(
-                            width: 12,
-                            height: 12,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        else
-                          StatusDot(color: color),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      value,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
+                      ),
+                      const SizedBox(width: 4),
+                      if (busy)
+                        const SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      else
+                        StatusDot(color: color),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  SizedBox(
+                    height: twoLines(valueStyle, 14, 1.43),
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: Text(
+                        value,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: valueStyle,
                       ),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      subline,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.outline,
+                  ),
+                  const SizedBox(height: 4),
+                  SizedBox(
+                    height: twoLines(sublineStyle, 12, 1.33),
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: Text(
+                        subline,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: sublineStyle,
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -290,10 +332,14 @@ class _EndpointsCard extends ConsumerWidget {
         children: [
           _endpointRow(context, 'Local', localUrl, 'OpenAI base URL'),
           if (publicUrlShown != null)
-            _endpointRow(context, 'Public', publicUrlShown,
-                tunnel.status == TunnelStatus.connected
-                    ? 'SSL (https) · via Cloudflare Tunnel'
-                    : 'SSL (https) · via Cloudflare Tunnel — not connected'),
+            _endpointRow(
+              context,
+              'Public',
+              publicUrlShown,
+              tunnel.status == TunnelStatus.connected
+                  ? 'SSL (https) · via Cloudflare Tunnel'
+                  : 'SSL (https) · via Cloudflare Tunnel — not connected',
+            ),
           _endpointRow(
             context,
             'Proxy key',
