@@ -1,0 +1,91 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# LLM Proxy Hub — Windows release workflow
+#
+# Builds the Flutter Windows app, bundles cloudflared.exe, and publishes a
+# GitHub Release containing a single zip archive.
+#
+# Triggers:
+#   • Push a tag matching  v*   →  automatic release (e.g.  git tag v1.0.0 && git push origin v1.0.0)
+#   • Actions tab → "Run workflow" → enter a version tag →  manual release
+# ─────────────────────────────────────────────────────────────────────────────
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag, e.g. v1.0.0'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Release (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter doctor
+        run: flutter doctor -v
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      # Analyze is informational — warnings should not block a release.
+      - name: Analyze (informational)
+        run: flutter analyze || true
+
+      - name: Build Windows
+        run: flutter build windows --release
+
+      - name: Bundle cloudflared
+        shell: pwsh
+        run: |
+          $out = "build\windows\x64\runner\Release"
+          if (-not (Test-Path $out)) { $out = "build\windows\runner\Release" }
+          if (-not (Test-Path $out)) { throw "Windows build output not found: $out" }
+          Invoke-WebRequest `
+            -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' `
+            -OutFile "$out\cloudflared.exe"
+          Write-Host "Bundled cloudflared.exe → $out"
+
+      - name: Archive Windows build
+        shell: pwsh
+        run: |
+          $out = "build\windows\x64\runner\Release"
+          if (-not (Test-Path $out)) { $out = "build\windows\runner\Release" }
+          Compress-Archive -Path "$out\*" -DestinationPath "proxy-claude-windows-x64.zip"
+          Write-Host "Created proxy-claude-windows-x64.zip"
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            echo "name=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: ${{ steps.tag.outputs.name }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(steps.tag.outputs.name, '-') }}
+          files: proxy-claude-windows-x64.zip

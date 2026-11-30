@@ -61,6 +61,8 @@ class _ProxyHubAppState extends ConsumerState<ProxyHubApp>
 
   @override
   void dispose() {
+    // Remove the tray icon when the widget tree is torn down.
+    trayManager.destroy();
     windowManager.removeListener(this);
     trayManager.removeListener(this);
     super.dispose();
@@ -95,9 +97,10 @@ class _ProxyHubAppState extends ConsumerState<ProxyHubApp>
     // with the container, so it also works while the window is in the tray.
     container.read(claudeCodeAutoSyncProvider);
 
-    if (settings.minimizeToTray) {
-      await _setupTray(container);
-    }
+    // The tray icon is always present while the app runs — it appears on
+    // launch and is removed on exit. `minimizeToTray` only controls whether
+    // closing the window hides it (background) or quits outright.
+    await _setupTray(container);
   }
 
   Future<void> _setupTray(ProviderContainer container) async {
@@ -124,14 +127,20 @@ class _ProxyHubAppState extends ConsumerState<ProxyHubApp>
 
   // ── Window events ──────────────────────────────────────────────────────────
 
+  /// Removes the tray icon and closes the window, ending the process.
+  Future<void> _exitApp() async {
+    await trayManager.destroy();
+    await windowManager.setPreventClose(false);
+    await windowManager.destroy();
+  }
+
   @override
   void onWindowClose() async {
     final minimize = ref.read(settingsNotifierProvider).minimizeToTray;
     if (minimize) {
       await windowManager.hide();
     } else {
-      await windowManager.setPreventClose(false);
-      await windowManager.destroy();
+      await _exitApp();
     }
   }
 
@@ -149,16 +158,14 @@ class _ProxyHubAppState extends ConsumerState<ProxyHubApp>
   }
 
   @override
-  void onTrayMenuItemClick(MenuItem item) {
+  Future<void> onTrayMenuItemClick(MenuItem item) async {
     switch (item.key) {
       case 'show':
         windowManager.show();
         windowManager.focus();
         break;
       case 'exit':
-        windowManager
-            .setPreventClose(false)
-            .then((_) => windowManager.destroy());
+        await _exitApp();
         break;
     }
   }

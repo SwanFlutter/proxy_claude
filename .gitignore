@@ -50,3 +50,6 @@ app.*.map.json
 # Project: cloudflared binaries are never committed
 cloudflared/
 *.part
+
+# ACL recovery artifacts (temporary)
+.acl-recovery/
