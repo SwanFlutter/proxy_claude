@@ -119,6 +119,7 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                   ),
                   initialValue: providerId,
                   enabled: providers.isNotEmpty,
+                  isExpanded: true,
                   items: [
                     for (final p in providers)
                       DropdownMenuItem(
@@ -165,6 +166,9 @@ class _ChatPageState extends ConsumerState<ChatPage> {
                   ),
                   initialValue: effectiveModelId,
                   enabled: models.isNotEmpty,
+                  // Constrain the selected item to the field width so long
+                  // model names ellipsize instead of overflowing the row.
+                  isExpanded: true,
                   items: [
                     for (final m in models)
                       DropdownMenuItem(
