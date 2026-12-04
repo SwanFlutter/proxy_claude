@@ -3,6 +3,93 @@ import 'dart:convert';
 
 import '../models/provider_config.dart';
 
+/// An `error` event inside an otherwise successful (HTTP 200) SSE stream —
+/// Anthropic Messages and OpenAI Responses upstreams report provider
+/// failures that way instead of a status code. Typed so the stream guard can
+/// classify it (rate limit, bad key, …) and fail over before anything has
+/// reached the client.
+class UpstreamSseException implements Exception {
+  final String message;
+
+  /// Provider error type (`overloaded_error`, `rate_limit_error`, …) or code.
+  final String type;
+
+  const UpstreamSseException(this.message, [this.type = '']);
+
+  @override
+  String toString() =>
+      'UpstreamSseException: $message${type.isEmpty ? '' : ' ($type)'}';
+}
+
+/// Re-frames a non-streaming chat completion as OpenAI SSE chunks — used when
+/// an upstream ignores `stream: true` and answers with plain JSON. Pure.
+Stream<List<int>> completionToSse(Map<String, dynamic> completion) {
+  final id = (completion['id'] ?? 'chatcmpl_${DateTime.now().microsecondsSinceEpoch}')
+      .toString();
+  final model = (completion['model'] ?? '').toString();
+  final created = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  final choices = completion['choices'] as List?;
+  final choice = choices != null && choices.isNotEmpty && choices.first is Map
+      ? (choices.first as Map).cast<String, dynamic>()
+      : const <String, dynamic>{};
+  final message =
+      (choice['message'] as Map?)?.cast<String, dynamic>() ?? const {};
+
+  String chunk(Map<String, dynamic> delta, {String? reason, Map? usage}) =>
+      'data: ${jsonEncode({
+        'id': id,
+        'object': 'chat.completion.chunk',
+        'created': created,
+        'model': model,
+        'choices': [
+          {'index': 0, 'delta': delta, 'finish_reason': reason},
+        ],
+        'usage': ?usage,
+      })}\n\n';
+
+  final frames = <String>[chunk({'role': 'assistant'})];
+  final text = message['content'];
+  if (text is String && text.isNotEmpty) frames.add(chunk({'content': text}));
+  final calls = message['tool_calls'] as List? ?? const [];
+  for (var i = 0; i < calls.length; i++) {
+    final call = calls[i];
+    if (call is! Map) continue;
+    final fn = (call['function'] as Map?)?.cast<String, dynamic>() ?? const {};
+    frames.add(chunk({
+      'tool_calls': [
+        {
+          'index': i,
+          'id': call['id'] ?? 'call_$i',
+          'type': 'function',
+          'function': {
+            'name': fn['name'] ?? '',
+            'arguments': fn['arguments'] ?? '{}',
+          },
+        },
+      ],
+    }));
+  }
+  final usage = completion['usage'];
+  frames.add(chunk(const {},
+      reason: (choice['finish_reason'] ?? 'stop').toString(),
+      usage: usage is Map ? usage : null));
+  frames.add('data: [DONE]\n\n');
+  return Stream.fromIterable(frames.map(utf8.encode));
+}
+
+/// True for the error envelopes gateways put inside an otherwise successful
+/// (HTTP 200) body or stream: OpenAI `{"error": …}`, Anthropic
+/// `{"type":"error", …}`, and the `{"code":"INVALID_API_KEY","message":"…"}`
+/// form used by one-api style panels (e.g. xingchiapi.com) — a string code
+/// plus a message and no payload.
+bool isErrorObject(Map json) =>
+    json.containsKey('error') ||
+    json['type'] == 'error' ||
+    (json['code'] is String &&
+        json['message'] is String &&
+        json['choices'] == null &&
+        json['data'] == null);
+
 Map<String, dynamic> encodeUpstreamRequest(
   ProviderApi api,
   String model,
@@ -491,8 +578,10 @@ Stream<List<int>> _responsesSseToChat(
       );
       finished = true;
     } else if (type == 'response.failed' || type == 'error') {
-      throw FormatException(
-        'Responses API stream failed: ${event['error'] ?? event}',
+      final error = event['error'];
+      throw UpstreamSseException(
+        'Responses API stream failed: ${error ?? event}',
+        error is Map ? '${error['code'] ?? error['type'] ?? ''}' : '',
       );
     }
   }
@@ -607,8 +696,10 @@ Stream<List<int>> _anthropicSseToChat(
         );
         finished = true;
       case 'error':
-        throw FormatException(
-          'Anthropic stream failed: ${event['error'] ?? event}',
+        final error = event['error'];
+        throw UpstreamSseException(
+          'Anthropic stream failed: ${error ?? event}',
+          error is Map ? '${error['type'] ?? error['code'] ?? ''}' : '',
         );
     }
   }

@@ -1,10 +1,16 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/model_router.dart';
+import '../../core/utils.dart';
+import '../../models/provider_config.dart';
 import '../../models/settings.dart';
 import '../../services/claude_code_config.dart';
+import '../../services/connectivity_check.dart';
 import '../../services/tunnel_manager.dart' show TunnelStatus;
+import '../../services/upstream_http.dart';
 import '../../state/controllers.dart';
 import '../widgets/common.dart';
 
@@ -23,6 +29,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   late TextEditingController _hostnameCtrl;
   late TextEditingController _cloudflaredPathCtrl;
   late TextEditingController _localKeyCtrl;
+  late TextEditingController _proxyUrlCtrl;
+  UpstreamRoute _route = UpstreamRoute.direct;
+  bool _testing = false;
+  List<ConnectivityResult>? _testResults;
+  String? _routeNote;
   bool _obscureToken = true;
   bool _obscureKey = true;
   bool _checkingVersion = false;
@@ -41,6 +52,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _cloudflaredPathCtrl = TextEditingController(text: s.cloudflaredPath);
     _localKeyCtrl =
         TextEditingController(text: ref.read(settingsServiceProvider).localApiKey);
+    _route = s.upstreamRoute;
+    _proxyUrlCtrl = TextEditingController(text: s.upstreamProxyUrl);
   }
 
   @override
@@ -52,7 +65,69 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     _hostnameCtrl.dispose();
     _cloudflaredPathCtrl.dispose();
     _localKeyCtrl.dispose();
+    _proxyUrlCtrl.dispose();
     super.dispose();
+  }
+
+  /// Reads what the selected route needs before it is used: the Windows
+  /// proxy settings, or the resolution of a custom SOCKS host.
+  Future<String> _prepareRoute() async {
+    final notes = <String>[];
+    if (_route == UpstreamRoute.system) {
+      final spec = await SystemProxy.refresh(note: notes.add);
+      notes.insert(0, spec == null
+          ? 'No enabled proxy found in Windows — this route connects directly.'
+          : 'Windows proxy: ${spec.redacted}');
+    }
+    await UpstreamHttp.preResolve(_proxyUrlCtrl.text.trim());
+    return notes.join(' ');
+  }
+
+  /// Probes every provider endpoint through the selected route.
+  Future<void> _testUpstream() async {
+    setState(() => _testing = true);
+    final note = await _prepareRoute();
+    final client = UpstreamHttp.open(_route, _proxyUrlCtrl.text.trim());
+    List<ConnectivityResult> results;
+    try {
+      // Add endpoints of enabled custom providers so they appear in the test.
+      final customEndpoints = ref
+          .read(providersProvider)
+          .where((p) => p.enabled && p.preset == ProviderPreset.custom && p.baseUrl.isNotEmpty)
+          .map((p) => (p.name, joinUrl(p.baseUrl, p.modelsPath)))
+          .toList();
+      results = await ConnectivityCheck.run(client, extra: customEndpoints);
+    } finally {
+      client.close();
+    }
+    if (!mounted) return;
+    setState(() {
+      _testing = false;
+      _testResults = results;
+      _routeNote = note.isEmpty ? null : note;
+    });
+  }
+
+  Future<void> _saveUpstream() async {
+    final url = _proxyUrlCtrl.text.trim();
+    if (_route == UpstreamRoute.custom && ProxySpec.tryParse(url) == null) {
+      showSnack(context,
+          'Proxy URL is not valid — use http://host:port or socks5://host:port.',
+          error: true);
+      return;
+    }
+    final note = await _prepareRoute();
+    ref
+        .read(settingsNotifierProvider.notifier)
+        .update(ref
+            .read(settingsNotifierProvider)
+            .copyWith(upstreamRoute: _route, upstreamProxyUrl: url));
+    if (!mounted) return;
+    setState(() => _routeNote = note.isEmpty ? null : note);
+    showSnack(context,
+        'Upstream connection saved — providers are reached via ${_route.label}.');
+    // Re-fetch the model lists on the new route so blocked providers show up.
+    unawaited(ref.read(syncControllerProvider.notifier).syncNow());
   }
 
   AppSettings _buildSettings(AppSettings current) {
@@ -398,6 +473,101 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   child: const Text('Save Sync Settings'),
                 ),
               ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // ── Upstream connection: how the app itself reaches the providers ────
+        SectionCard(
+          icon: Icons.vpn_key_outlined,
+          title: 'Upstream Connection',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'How this app reaches the providers. It ignores the Windows proxy on its '
+                'own, so a VPN working in "system proxy" mode unblocks the browser but '
+                'not the app — choose "Windows system proxy" (or enter the proxy) '
+                'whenever a provider is filtered on your direct route.',
+                style: theme.textTheme.bodySmall?.copyWith(color: outline),
+              ),
+              const SizedBox(height: 10),
+              SegmentedButton<UpstreamRoute>(
+                segments: [
+                  for (final r in UpstreamRoute.values)
+                    ButtonSegment(value: r, label: Text(r.label)),
+                ],
+                selected: {_route},
+                onSelectionChanged: (sel) => setState(() => _route = sel.first),
+              ),
+              if (_route == UpstreamRoute.custom) ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _proxyUrlCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Proxy URL',
+                    hintText:
+                        'http://127.0.0.1:10809  ·  socks5://127.0.0.1:10808',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+              if (_routeNote != null) ...[
+                const SizedBox(height: 6),
+                Text(_routeNote!,
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: theme.colorScheme.tertiary)),
+              ],
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _testing ? null : _testUpstream,
+                    icon: _testing
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.network_check, size: 18),
+                    label: Text(_testing ? 'Testing…' : 'Test connection'),
+                  ),
+                  const SizedBox(width: 12),
+                  FilledButton(
+                    onPressed: _saveUpstream,
+                    child: const Text('Save Connection'),
+                  ),
+                ],
+              ),
+              if (_testResults != null) ...[
+                const SizedBox(height: 10),
+                for (final r in _testResults!)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Row(
+                      children: [
+                        Icon(
+                          r.ok ? Icons.check_circle_outline : Icons.cancel_outlined,
+                          size: 16,
+                          color: r.ok
+                              ? theme.colorScheme.primary
+                              : theme.colorScheme.error,
+                        ),
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          width: 190,
+                          child: Text(r.label, style: theme.textTheme.bodySmall),
+                        ),
+                        Expanded(
+                          child: Text(r.summary,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                  color: outline, fontFamily: 'Consolas')),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
             ],
           ),
         ),

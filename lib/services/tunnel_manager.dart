@@ -63,11 +63,24 @@ class TunnelException implements Exception {
 ///    scrapes the generated trycloudflare.com URL from stdout
 ///  - health: "Registered tunnel connection" → connected; process exit → error
 class TunnelManager {
-  TunnelManager(this._logs, {required this.downloadDir, required this.pathOverride});
+  TunnelManager(
+    this._logs, {
+    required this.downloadDir,
+    required this.pathOverride,
+    this.httpClientFactory,
+    this.processEnvironment,
+  });
 
   final LogService _logs;
   final String downloadDir;
   final String? Function() pathOverride;
+
+  /// Builds the client used to download cloudflared — defaults to a plain
+  /// one; the app passes one that follows its upstream route (proxy) setting.
+  final http.Client Function()? httpClientFactory;
+
+  /// Extra environment (e.g. `HTTPS_PROXY`) for the cloudflared process.
+  final Map<String, String> Function()? processEnvironment;
 
   static const downloadUrl =
       'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe';
@@ -128,7 +141,7 @@ class TunnelManager {
     final dest = p.join(downloadDir, 'cloudflared.exe');
     final tmp = '$dest.part';
     _logs.info(LogCategory.tunnel, 'Downloading cloudflared from GitHub releases…');
-    final client = http.Client();
+    final client = httpClientFactory?.call() ?? http.Client();
     try {
       final resp = await client
           .send(http.Request('GET', Uri.parse(downloadUrl)))
@@ -214,7 +227,10 @@ class TunnelManager {
       _proc = await Process.start(
         binary,
         args,
-        environment: mode == TunnelMode.token ? {'TUNNEL_TOKEN': token} : null,
+        environment: {
+          if (mode == TunnelMode.token) 'TUNNEL_TOKEN': token,
+          ...?processEnvironment?.call(),
+        },
       );
     } catch (e) {
       _set(TunnelRuntime(

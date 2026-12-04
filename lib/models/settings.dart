@@ -2,6 +2,23 @@ import 'package:material_ui/material_ui.dart';
 
 enum TunnelMode { token, quick }
 
+/// How the app's own outbound traffic (model lists, chat, health probes,
+/// cloudflared download) reaches the providers.
+///
+/// Dart's HttpClient ignores the proxy configured in Windows — it only reads
+/// `HTTP_PROXY` / `HTTPS_PROXY` environment variables. A VPN tool running in
+/// "system proxy" mode therefore unblocks the browser but **not** this app,
+/// which keeps connecting straight to the provider and fails wherever that
+/// route is filtered. `system` reads the Windows setting and uses it.
+enum UpstreamRoute {
+  direct('Direct connection'),
+  system('Windows system proxy'),
+  custom('Custom proxy');
+
+  final String label;
+  const UpstreamRoute(this.label);
+}
+
 extension TunnelModeX on TunnelMode {
   String get label => switch (this) {
         TunnelMode.token => 'Tunnel Token (Cloudflare-managed)',
@@ -82,6 +99,14 @@ class AppSettings {
   final String publicHostname;
   final String cloudflaredPath;
 
+  // ── Upstream connection ───────────────────────────────────────────────────
+  /// Where the app's own requests to the providers go through.
+  final UpstreamRoute upstreamRoute;
+
+  /// Only for [UpstreamRoute.custom]: `http://host:port`,
+  /// `http://user:pass@host:port` or `socks5://host:port`.
+  final String upstreamProxyUrl;
+
   // ── Claude Code integration ────────────────────────────────────────────────
   /// Write the tunnel's public URL into Claude Code's settings.json instead of
   /// `http://127.0.0.1:<port>`.
@@ -122,6 +147,8 @@ class AppSettings {
     this.claudeCodeKeepInSync = true,
     this.claudeCodeAutoModels = true,
     this.claudeCodePath = '',
+    this.upstreamRoute = UpstreamRoute.direct,
+    this.upstreamProxyUrl = '',
   });
 
   /// Bumped whenever a default changes meaning so that settings saved by an
@@ -154,6 +181,8 @@ class AppSettings {
     bool? claudeCodeKeepInSync,
     bool? claudeCodeAutoModels,
     String? claudeCodePath,
+    UpstreamRoute? upstreamRoute,
+    String? upstreamProxyUrl,
   }) =>
       AppSettings(
         port: port ?? this.port,
@@ -183,6 +212,8 @@ class AppSettings {
         claudeCodeAutoModels:
             claudeCodeAutoModels ?? this.claudeCodeAutoModels,
         claudeCodePath: claudeCodePath ?? this.claudeCodePath,
+        upstreamRoute: upstreamRoute ?? this.upstreamRoute,
+        upstreamProxyUrl: upstreamProxyUrl ?? this.upstreamProxyUrl,
       );
 
   Map<String, dynamic> toJson() => {
@@ -210,6 +241,8 @@ class AppSettings {
         'claudeCodeKeepInSync': claudeCodeKeepInSync,
         'claudeCodeAutoModels': claudeCodeAutoModels,
         'claudeCodePath': claudeCodePath,
+        'upstreamRoute': upstreamRoute.index,
+        'upstreamProxyUrl': upstreamProxyUrl,
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> j) {
@@ -248,6 +281,9 @@ class AppSettings {
       claudeCodeKeepInSync: (j['claudeCodeKeepInSync'] ?? true) as bool,
       claudeCodeAutoModels: (j['claudeCodeAutoModels'] ?? true) as bool,
       claudeCodePath: (j['claudeCodePath'] ?? '') as String,
+      upstreamRoute: UpstreamRoute
+          .values[((j['upstreamRoute'] as num?)?.toInt() ?? 0).clamp(0, 2)],
+      upstreamProxyUrl: (j['upstreamProxyUrl'] ?? '') as String,
     );
   }
 }

@@ -5,10 +5,12 @@ import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/legacy.dart';
 
 import 'app.dart';
+import 'models/log_entry.dart';
 import 'services/log_service.dart';
 import 'services/model_registry.dart';
 import 'services/settings_service.dart';
 import 'services/tunnel_manager.dart';
+import 'services/upstream_http.dart';
 import 'state/controllers.dart';
 
 Future<void> main() async {
@@ -24,6 +26,12 @@ Future<void> main() async {
   final logs = LogService();
   logs.system('LLM Proxy Hub starting…');
 
+  // Dart never looks at the Windows proxy on its own: read it (and resolve a
+  // custom SOCKS host) before anything connects, so "Windows system proxy"
+  // works from the very first model sync.
+  await UpstreamHttp.prepare(settingsService.appSettings,
+      note: (m) => logs.warn(LogCategory.system, m));
+
   // Restore the persisted routing cache so /v1/models works immediately.
   final registry = ModelRegistry(
     logs,
@@ -36,6 +44,13 @@ Future<void> main() async {
     logs,
     downloadDir: p.join(supportDir.path, 'bin'),
     pathOverride: () => settingsService.appSettings.cloudflaredPath,
+    // cloudflared download + process follow the same route as the providers.
+    httpClientFactory: () => UpstreamHttp.open(
+        settingsService.appSettings.upstreamRoute,
+        settingsService.appSettings.upstreamProxyUrl),
+    processEnvironment: () => UpstreamHttp.processEnvironment(
+        settingsService.appSettings.upstreamRoute,
+        settingsService.appSettings.upstreamProxyUrl),
   );
 
   runApp(

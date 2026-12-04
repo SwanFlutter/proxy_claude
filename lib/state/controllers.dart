@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:http/http.dart' as http;
 import '../models/log_entry.dart';
 import '../models/model_info.dart';
 import '../models/provider_config.dart';
@@ -14,6 +13,7 @@ import '../services/proxy_server.dart';
 import '../services/settings_service.dart';
 import '../services/tunnel_manager.dart';
 import '../services/upstream_client.dart';
+import '../services/upstream_http.dart';
 
 // ── Service providers ────────────────────────────────────────────────────────
 // Most are overridden with pre-built instances at app bootstrap (main.dart).
@@ -29,8 +29,33 @@ final registryProvider = Provider<ModelRegistry>(
 final tunnelManagerProvider = Provider<TunnelManager>(
     (ref) => throw StateError('TunnelManager not initialized'));
 
-final upstreamClientProvider =
-    Provider<UpstreamClient>((ref) => UpstreamClient(http.Client()));
+/// The one client every upstream request goes through. It is created for
+/// the configured route (direct / Windows system proxy / custom proxy) and
+/// **re-wired in place** when that setting changes, so the running proxy
+/// server and the chat core never have to be rebuilt (which would stop the
+/// server) — only the outgoing sockets take the new route.
+final upstreamClientProvider = Provider<UpstreamClient>((ref) {
+  (UpstreamRoute, String) routeOf(AppSettings s) =>
+      (s.upstreamRoute, s.upstreamProxyUrl);
+  final (route, proxyUrl) =
+      ref.watch(settingsNotifierProvider.select(routeOf));
+  final logs = ref.watch(logServiceProvider);
+  final client = UpstreamClient(UpstreamHttp.open(route, proxyUrl));
+  ref.onDispose(client.dispose);
+  ref.listen<(UpstreamRoute, String)>(settingsNotifierProvider.select(routeOf),
+      (prev, next) {
+    if (prev == next) return;
+    client.replaceClient(UpstreamHttp.open(next.$1, next.$2));
+    if (next.$1 != UpstreamRoute.direct) {
+      logs.info(LogCategory.system,
+          'Upstream connection switched to ${next.$1.label}'
+          '${next.$1 == UpstreamRoute.custom ? ' (${ProxySpec.tryParse(next.$2) ?? next.$2})' : ''}');
+    } else {
+      logs.info(LogCategory.system, 'Upstream connection switched to direct');
+    }
+  });
+  return client;
+});
 
 final chatCoreProvider = Provider<ChatProxyCore>((ref) {
   final svc = ref.watch(settingsServiceProvider);

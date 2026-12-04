@@ -1,7 +1,7 @@
 name: proxy_claude
 description: "LLM Proxy Hub — local LLM proxy & model manager for Windows with Cloudflare Tunnel support."
 publish_to: 'none'
-version: 2.0.1
+version: 2.1.0
 
 environment:
   sdk: ^3.13.5
@@ -37,6 +37,7 @@ dependencies:
   # also what `flutter create` emits now. Pinned so the SDK's bundled material
   # and this package can never drift into two separate class hierarchies.
   material_ui: ^1.11.1
+  socks5_proxy: ^2.1.2
 
 dev_dependencies:
   flutter_test:

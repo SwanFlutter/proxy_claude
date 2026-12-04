@@ -66,6 +66,20 @@ class FailureClassifier {
     caseSensitive: false,
   );
 
+  /// Bad credentials worded around *tokens* — the way most gateways and
+  /// custom providers put it ("your token has been deactivated", "API token
+  /// expired", "invalid key"). The key is dead, not the request: never
+  /// blame the model, block the provider and fail over.
+  static final RegExp _authWording = RegExp(
+    r'\b(api[ _-]?key|token|secret|access key)\b.{0,40}\b(invalid|expired|'
+    r'revoked|deactivated|disabled|suspend|blocked|not found|wrong|'
+    r'no longer (valid|active)|has been (revoked|disabled|deactivated|blocked))|'
+    r'\binvalid (api[ _-]?key|token|secret)|\bunauthori[sz]ed\b|'
+    r'authentication_error|permission_error|invalid_api_key|'
+    r'(token|key)_not_found|missing (api[ _-]?key|token)',
+    caseSensitive: false,
+  );
+
   /// Model-level: still listed, but no longer usable without paying.
   static final RegExp _notFreeWording = RegExp(
     r'payment required|no longer free|not free|free (tier|plan|variant).*(end|'
@@ -100,7 +114,13 @@ class FailureClassifier {
     final text = body.trim();
     final lower = text.toLowerCase();
 
-    if (status == 402) return FailureKind.notFree;
+    if (status == 402) {
+      // "Insufficient credits" / "quota exceeded" is the *account*, every
+      // model of this provider answers the same way — never retire on it.
+      // A bare 402 ("Payment required") means the model itself went paid.
+      if (_accountWording.hasMatch(lower)) return FailureKind.accountLimit;
+      return FailureKind.notFree;
+    }
     if (status == 405 && lower.contains('payment')) {
       return FailureKind.notFree;
     }
@@ -121,6 +141,7 @@ class FailureClassifier {
     }
 
     if (status == 403) {
+      if (_authWording.hasMatch(lower)) return FailureKind.auth;
       if (_accountWording.hasMatch(lower)) return FailureKind.accountLimit;
       if (_notFreeWording.hasMatch(lower)) return FailureKind.notFree;
       return FailureKind.auth;
@@ -128,6 +149,7 @@ class FailureClassifier {
 
     if (status == 400 || status == 422 || status == 409) {
       if (_contextOverflow.hasMatch(lower)) return FailureKind.transient;
+      if (_authWording.hasMatch(lower)) return FailureKind.auth;
       if (_accountWording.hasMatch(lower)) return FailureKind.accountLimit;
       if (_notFreeWording.hasMatch(lower)) return FailureKind.notFree;
       if (_modelUnavailableWording.hasMatch(lower)) {
@@ -141,6 +163,7 @@ class FailureClassifier {
       // retire. Only an explicit "free tier ended" counts as not free any more.
       // An explicit account/billing limit applies to every model of that
       // account, so the failover chain can skip the provider's siblings.
+      if (_authWording.hasMatch(lower)) return FailureKind.auth;
       if (_accountWording.hasMatch(lower)) return FailureKind.accountLimit;
       if (_notFreeWording.hasMatch(lower)) return FailureKind.notFree;
       return FailureKind.transient;

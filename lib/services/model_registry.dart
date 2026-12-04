@@ -293,6 +293,24 @@ class ModelRegistry {
     }
   }
 
+  /// The model died **after** it had started answering (stream broke, stalled
+  /// or was truncated). That cost a whole generation, so unlike a refused
+  /// request it cools the model down right away: the client's own retry
+  /// (Claude Code retries on its own) then lands on the next model instead
+  /// of the one that just cut the work short.
+  void recordStreamBreak(String key, String reason, {DateTime? now}) {
+    final n = now ?? DateTime.now();
+    _transientFailures[key] = (_transientFailures[key] ?? 0) + 1;
+    final m = _byKey[key];
+    if (m == null) return;
+    _byKey[key] = m.copyWith(lastFailureReason: reason);
+    _cooldownUntil[key] = n.add(cooldown);
+    _logs.warn(LogCategory.request,
+        '${m.providerName} · ${m.id}: stream broke mid-response — cooling down '
+        'for ${cooldown.inMinutes} min ($reason)');
+    _emit();
+  }
+
   /// Marks the model as probed at [now] (health service only).
   void markProbed(ModelInfo model, {DateTime? now, String? failureReason}) {
     final existing = _byKey[model.key];

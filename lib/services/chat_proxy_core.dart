@@ -9,6 +9,8 @@ import '../models/model_info.dart';
 import '../models/provider_config.dart';
 import 'log_service.dart';
 import 'model_registry.dart';
+import 'stream_guard.dart';
+import 'upstream_api_adapter.dart';
 import 'upstream_client.dart';
 
 /// One (provider, model) hop in the failover chain.
@@ -95,6 +97,10 @@ List<FailoverCandidate> buildAutoChain({
     target: target,
     maxCandidates: maxCandidates,
     consented: consented,
+    // Every enabled provider keeps one slot even when its models rank below
+    // the cap: a dead key / exhausted quota on the first provider must never
+    // leave the chain with nothing else to switch to.
+    diversify: true,
   );
 
   final chain = <FailoverCandidate>[];
@@ -393,6 +399,15 @@ class ChatOutcome {
 /// credentials, forwards the request and fails over on
 /// 401/403/404/408/429/5xx/timeout/network errors.
 ///
+/// A failure never interrupts the client while it can still be repaired:
+/// * before anything has reached the client (status error, timeout, broken
+///   body, or a stream that dies / carries an error object / stalls before its
+///   first content event) the **next model is tried transparently** —
+///   same request, same response, only `x-proxy-attempt` tells;
+/// * once content is streaming the model cannot be swapped any more; the
+///   break is surfaced as a real error frame (never a fake `message_stop`)
+///   and the model is cooled down so the client's retry lands on the next one.
+///
 /// Every attempt also feeds the health bookkeeping: a model answering "no
 /// longer free / discontinued" is **retired** right away (when
 /// [autoRetire] is on), repeated rate limits / timeouts cool it down, and a
@@ -514,37 +529,75 @@ class ChatProxyCore {
       final status = resp.statusCode;
 
       if (status >= 200 && status < 300) {
-        registry.recordSuccess(cand.model.key);
         if (wantStream) {
-          final stream = resp.stream
-              .transform<List<int>>(StreamTransformer.fromHandlers(
-                  handleError: (e, st, sink) {
-            logs.error(LogCategory.request,
-                'Upstream stream broke after ${sw.elapsedMilliseconds}ms: $e');
-            sink.close();
-          }));
-          logs.requestLog(
-            provider: cand.provider.name,
-            model: cand.model.id,
-            status: status,
-            latencyMs: ttfbMs,
-            attempt: i + 1,
-            total: chain.length,
-            streaming: true,
+          // HTTP 200 is not a success yet: the upstream may still report a cut
+          // token / exhausted quota / dead key as an error object *inside* the
+          // stream, or close / stall it. Nothing has reached the client so far,
+          // so the guard reads up to the first content event and a failure
+          // here fails over to the next model transparently.
+          final guard = SseStreamGuard(
+            resp.stream,
+            idleTimeout: bodyTimeout,
+            onErrorFrame: (text, code) {
+              logs.warn(
+                  LogCategory.request,
+                  '${cand.provider.name} · ${cand.model.id}: error frame after content '
+                  'started (HTTP $code) — ${UpstreamClient.snippet(text)}');
+              _applyFailure(
+                  cand,
+                  FailureClassifier.classify(status: code, body: text),
+                  code,
+                  text,
+                  blockedProviders);
+            },
+            onBreak: (reason) {
+              logs.error(
+                  LogCategory.request,
+                  '${cand.provider.name} · ${cand.model.id}: stream broke after '
+                  '${sw.elapsedMilliseconds}ms — $reason');
+              registry.recordStreamBreak(cand.model.key, 'stream broke: $reason');
+            },
           );
-          return ChatOutcome(
-            statusCode: status,
-            contentType: resp.headers['content-type'] ?? 'text/event-stream',
-            stream: stream,
-            headers: _proxyHeaders(cand, i + 1, auto),
-            providerId: cand.provider.id,
-            modelId: cand.model.id,
-            attempts: attempted,
-            attemptLog: attemptLines,
-          );
-        }
-        try {
-          final bytes = await resp.stream.toBytes().timeout(bodyTimeout);
+          final probe = await guard.probe();
+          if (!probe.ok) {
+            final kind = probe.problem == StreamProblem.errorFrame
+                ? FailureClassifier.classify(
+                    status: probe.errorStatus ?? 500,
+                    body: probe.errorText ?? '')
+                : FailureKind.transient;
+            final label = switch (probe.problem) {
+              StreamProblem.errorFrame =>
+                'in-stream HTTP ${probe.errorStatus ?? 500}',
+              StreamProblem.broke => 'stream broke',
+              StreamProblem.stalled =>
+                'stalled (no content for ${bodyTimeout.inSeconds}s)',
+              StreamProblem.empty => 'empty stream',
+              null => 'error',
+            };
+            final line = _attemptLine(
+                i, chain.length, cand, label, sw.elapsedMilliseconds);
+            attemptLines.add(line);
+            final detail = probe.errorText != null
+                ? ' (${UpstreamClient.snippet(probe.errorText!)})'
+                : '';
+            logs.warn(LogCategory.request, '$line — failing over$detail');
+            if (!kind.retryable) {
+              return ChatOutcome.error(
+                probe.errorStatus ?? 502,
+                'Upstream returned $label: ${probe.errorText ?? ''}',
+                attempts: attempted,
+                attemptLog: attemptLines,
+                providerId: cand.provider.id,
+                modelId: cand.model.id,
+                bodyBytes: utf8.encode(probe.errorText ?? ''),
+                contentType: 'application/json; charset=utf-8',
+              );
+            }
+            _applyFailure(cand, kind, probe.errorStatus ?? 500,
+                probe.errorText ?? '', blockedProviders);
+            continue;
+          }
+          registry.recordSuccess(cand.model.key);
           logs.requestLog(
             provider: cand.provider.name,
             model: cand.model.id,
@@ -552,24 +605,82 @@ class ChatProxyCore {
             latencyMs: sw.elapsedMilliseconds,
             attempt: i + 1,
             total: chain.length,
+            streaming: true,
           );
           return ChatOutcome(
             statusCode: status,
-            contentType: resp.headers['content-type'] ?? 'application/json',
-            bytes: bytes,
+            contentType: 'text/event-stream; charset=utf-8',
+            stream: guard.follow(),
             headers: _proxyHeaders(cand, i + 1, auto),
             providerId: cand.provider.id,
             modelId: cand.model.id,
             attempts: attempted,
             attemptLog: attemptLines,
           );
+        }
+        List<int> bytes;
+        try {
+          bytes = await resp.stream.toBytes().timeout(bodyTimeout);
         } on TimeoutException {
-          final line =
-              _attemptLine(i, chain.length, cand, 'body timeout', sw.elapsedMilliseconds);
+          final line = _attemptLine(
+              i, chain.length, cand, 'body timeout', sw.elapsedMilliseconds);
           attemptLines.add(line);
           logs.warn(LogCategory.request, '$line — failing over');
+          registry.recordTransientFailure(cand.model.key, 'body timeout');
+          continue;
+        } catch (e) {
+          final line = _attemptLine(
+              i, chain.length, cand, 'body broke: $e', sw.elapsedMilliseconds);
+          attemptLines.add(line);
+          logs.warn(LogCategory.request, '$line — failing over');
+          registry.recordTransientFailure(cand.model.key, 'body broke: $e');
           continue;
         }
+        // Some gateways answer HTTP 200 with an error object instead of a
+        // completion — treat it exactly like the status it should have sent.
+        final embedded = _embeddedError(bytes);
+        if (embedded != null) {
+          final (errText, errStatus) = embedded;
+          final kind = FailureClassifier.classify(status: errStatus, body: errText);
+          final line = _attemptLine(i, chain.length, cand,
+              'HTTP 200 with error object ($errStatus)', sw.elapsedMilliseconds);
+          attemptLines.add(line);
+          logs.warn(LogCategory.request,
+              '$line — failing over (${UpstreamClient.snippet(errText)})');
+          if (!kind.retryable) {
+            return ChatOutcome.error(
+              errStatus,
+              'Upstream returned an error object: ${UpstreamClient.snippet(errText)}',
+              attempts: attempted,
+              attemptLog: attemptLines,
+              providerId: cand.provider.id,
+              modelId: cand.model.id,
+              bodyBytes: bytes,
+              contentType: resp.headers['content-type'] ?? 'application/json',
+            );
+          }
+          _applyFailure(cand, kind, errStatus, errText, blockedProviders);
+          continue;
+        }
+        registry.recordSuccess(cand.model.key);
+        logs.requestLog(
+          provider: cand.provider.name,
+          model: cand.model.id,
+          status: status,
+          latencyMs: sw.elapsedMilliseconds,
+          attempt: i + 1,
+          total: chain.length,
+        );
+        return ChatOutcome(
+          statusCode: status,
+          contentType: resp.headers['content-type'] ?? 'application/json',
+          bytes: bytes,
+          headers: _proxyHeaders(cand, i + 1, auto),
+          providerId: cand.provider.id,
+          modelId: cand.model.id,
+          attempts: attempted,
+          attemptLog: attemptLines,
+        );
       }
 
       // Error status: capture body, decide passthrough vs failover.
@@ -599,32 +710,7 @@ class ChatProxyCore {
       attemptLines.add(line);
       logs.warn(LogCategory.request, '$line — failing over ($lastSnippet)');
 
-      // Health bookkeeping — see ModelRegistry.
-      switch (kind) {
-        case FailureKind.notFree:
-          if (autoRetire()) {
-            registry.retire(
-              cand.provider.id,
-              cand.model.id,
-              FailureClassifier.describe(kind, status, errText),
-            );
-          } else {
-            registry.recordTransientFailure(
-                cand.model.key, FailureClassifier.describe(kind, status, errText));
-          }
-        case FailureKind.accountLimit:
-          _warnProvider(
-              cand.provider, 'account limit / billing — $lastSnippet');
-          blockedProviders.add(cand.provider.id);
-        case FailureKind.auth:
-          _warnProvider(cand.provider,
-              'rejected the API key (HTTP $status) — check the key in Providers');
-          blockedProviders.add(cand.provider.id);
-        case FailureKind.transient:
-        case FailureKind.badRequest:
-          registry.recordTransientFailure(
-              cand.model.key, FailureClassifier.describe(kind, status, errText));
-      }
+      _applyFailure(cand, kind, status, errText, blockedProviders);
     }
 
     return ChatOutcome.error(
@@ -650,6 +736,55 @@ class ChatProxyCore {
           'x-proxy-auto-task': auto.plan.complexity.label,
         },
       };
+
+  /// Health bookkeeping for one refused attempt — retire / cool down / block
+  /// the provider, depending on who is to blame (see [FailureClassifier]).
+  void _applyFailure(
+    FailoverCandidate cand,
+    FailureKind kind,
+    int status,
+    String errText,
+    Set<String> blockedProviders,
+  ) {
+    switch (kind) {
+      case FailureKind.notFree:
+        if (autoRetire()) {
+          registry.retire(
+            cand.provider.id,
+            cand.model.id,
+            FailureClassifier.describe(kind, status, errText),
+          );
+        } else {
+          registry.recordTransientFailure(
+              cand.model.key, FailureClassifier.describe(kind, status, errText));
+        }
+      case FailureKind.accountLimit:
+        _warnProvider(cand.provider,
+            'account limit / billing — ${UpstreamClient.snippet(errText)}');
+        blockedProviders.add(cand.provider.id);
+      case FailureKind.auth:
+        _warnProvider(cand.provider,
+            'rejected the API key (HTTP $status) — check the key in Providers');
+        blockedProviders.add(cand.provider.id);
+      case FailureKind.transient:
+      case FailureKind.badRequest:
+        registry.recordTransientFailure(
+            cand.model.key, FailureClassifier.describe(kind, status, errText));
+    }
+  }
+
+  /// A 200 whose body is an error object (`{"error": …}`) rather than a
+  /// completion: returns the body and the HTTP status it implies, else null.
+  (String, int)? _embeddedError(List<int> bytes) {
+    try {
+      final text = utf8.decode(bytes);
+      final decoded = jsonDecode(text);
+      if (decoded is Map && isErrorObject(decoded)) {
+        return (text, SseStreamGuard.inferErrorStatus(decoded));
+      }
+    } catch (_) {}
+    return null;
+  }
 
   String _attemptLine(
       int attempt, int total, FailoverCandidate c, String result, int ms) {

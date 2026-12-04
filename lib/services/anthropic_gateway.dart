@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'stream_guard.dart';
+
 /// Translates between the **Anthropic Messages API** (spoken by Claude Code)
 /// and the OpenAI-compatible format used by our upstream providers.
 ///
@@ -256,87 +258,116 @@ Stream<List<int>> openAiSseToAnthropicSse(
   final toolBlockIndex = <int, int>{};
   var outputChars = 0;
   var stopReason = 'end_turn';
+  String? failure;
 
-  await for (final line in upstream
-      .transform(utf8.decoder)
-      .transform(const LineSplitter())) {
-    final l = line.trim();
-    if (l.isEmpty || !l.startsWith('data:')) continue;
-    final payload = l.substring(5).trim();
-    if (payload == '[DONE]') break;
-    Map<String, dynamic> chunk;
-    try {
-      final decoded = jsonDecode(payload);
-      if (decoded is! Map<String, dynamic>) continue;
-      chunk = decoded;
-    } catch (_) {
-      continue;
-    }
-    final choices = chunk['choices'] as List?;
-    if (choices == null || choices.isEmpty) continue;
-    final choice = choices.first;
-    if (choice is! Map<String, dynamic>) continue;
-    final delta = (choice['delta'] ?? const {}) as Map<String, dynamic>;
-
-    final text = delta['content'];
-    if (text is String && text.isNotEmpty) {
-      if (textBlockIndex == null) {
-        textBlockIndex = nextBlockIndex++;
-        yield utf8.encode(frame('content_block_start', {
-          'type': 'content_block_start',
-          'index': textBlockIndex,
-          'content_block': {'type': 'text', 'text': ''},
-        }));
+  try {
+    await for (final line in upstream
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())) {
+      final l = line.trim();
+      if (l.isEmpty || !l.startsWith('data:')) continue;
+      final payload = l.substring(5).trim();
+      if (payload == '[DONE]') break;
+      Map<String, dynamic> chunk;
+      try {
+        final decoded = jsonDecode(payload);
+        if (decoded is! Map<String, dynamic>) continue;
+        chunk = decoded;
+      } catch (_) {
+        continue;
       }
-      outputChars += text.length;
-      yield utf8.encode(frame('content_block_delta', {
-        'type': 'content_block_delta',
-        'index': textBlockIndex,
-        'delta': {'type': 'text_delta', 'text': text},
-      }));
-    }
+      // An error object in the stream is never content: it becomes an
+      // Anthropic `error` event, so the client knows the message did not
+      // complete (and retries) instead of receiving a fake `message_stop`.
+      if (chunk.containsKey('error') || chunk['type'] == 'error') {
+        failure = _errorText(chunk);
+        break;
+      }
+      final choices = chunk['choices'] as List?;
+      if (choices == null || choices.isEmpty) continue;
+      final choice = choices.first;
+      if (choice is! Map<String, dynamic>) continue;
+      final delta = (choice['delta'] ?? const {}) as Map<String, dynamic>;
 
-    final toolDeltas = delta['tool_calls'] as List?;
-    if (toolDeltas != null) {
-      for (final t in toolDeltas) {
-        if (t is! Map) continue;
-        final idx = (t['index'] as num?)?.toInt() ?? 0;
-        if (!toolBlockIndex.containsKey(idx)) {
-          final fn = (t['function'] ?? const {}) as Map<String, dynamic>;
-          final bi = nextBlockIndex++;
-          toolBlockIndex[idx] = bi;
+      final text = delta['content'];
+      if (text is String && text.isNotEmpty) {
+        if (textBlockIndex == null) {
+          textBlockIndex = nextBlockIndex++;
           yield utf8.encode(frame('content_block_start', {
             'type': 'content_block_start',
-            'index': bi,
-            'content_block': {
-              'type': 'tool_use',
-              'id': (t['id'] ?? 'toolu_$bi') as String,
-              'name': (fn['name'] ?? '') as String,
-              'input': const {},
-            },
+            'index': textBlockIndex,
+            'content_block': {'type': 'text', 'text': ''},
           }));
         }
-        final fn = (t['function'] ?? const {}) as Map<String, dynamic>;
-        final args = fn['arguments'];
-        if (args is String && args.isNotEmpty) {
-          yield utf8.encode(frame('content_block_delta', {
-            'type': 'content_block_delta',
-            'index': toolBlockIndex[idx]!,
-            'delta': {'type': 'input_json_delta', 'partial_json': args},
-          }));
+        outputChars += text.length;
+        yield utf8.encode(frame('content_block_delta', {
+          'type': 'content_block_delta',
+          'index': textBlockIndex,
+          'delta': {'type': 'text_delta', 'text': text},
+        }));
+      }
+
+      final toolDeltas = delta['tool_calls'] as List?;
+      if (toolDeltas != null) {
+        for (final t in toolDeltas) {
+          if (t is! Map) continue;
+          final idx = (t['index'] as num?)?.toInt() ?? 0;
+          if (!toolBlockIndex.containsKey(idx)) {
+            final fn = (t['function'] ?? const {}) as Map<String, dynamic>;
+            final bi = nextBlockIndex++;
+            toolBlockIndex[idx] = bi;
+            yield utf8.encode(frame('content_block_start', {
+              'type': 'content_block_start',
+              'index': bi,
+              'content_block': {
+                'type': 'tool_use',
+                'id': (t['id'] ?? 'toolu_$bi') as String,
+                'name': (fn['name'] ?? '') as String,
+                'input': const {},
+              },
+            }));
+          }
+          final fn = (t['function'] ?? const {}) as Map<String, dynamic>;
+          final args = fn['arguments'];
+          if (args is String && args.isNotEmpty) {
+            yield utf8.encode(frame('content_block_delta', {
+              'type': 'content_block_delta',
+              'index': toolBlockIndex[idx]!,
+              'delta': {'type': 'input_json_delta', 'partial_json': args},
+            }));
+          }
         }
       }
-    }
 
-    final fr = choice['finish_reason'];
-    if (fr != null) {
-      stopReason = switch (fr) {
-        'tool_calls' => 'tool_use',
-        'length' => 'max_tokens',
-        'stop_sequence' => 'stop_sequence',
-        _ => 'end_turn',
-      };
+      final fr = choice['finish_reason'];
+      if (fr != null) {
+        stopReason = switch (fr) {
+          'tool_calls' => 'tool_use',
+          'length' => 'max_tokens',
+          'stop_sequence' => 'stop_sequence',
+          _ => 'end_turn',
+        };
+      }
     }
+  } on UpstreamStreamBreak catch (e) {
+    failure = e.reason;
+  } catch (e) {
+    failure = '$e';
+  }
+
+  if (failure != null) {
+    // Never pretend a cut response completed: `message_stop` would make the
+    // client act on truncated text / a half-written tool call.
+    yield utf8.encode(frame('error', {
+      'type': 'error',
+      'error': {
+        'type': 'overloaded_error',
+        'message': 'Upstream stream broke mid-response: $failure. '
+            'The proxy has put this model on cooldown — retrying routes the '
+            'request to the next model.',
+      },
+    }));
+    return;
   }
 
   for (var i = 0; i < nextBlockIndex; i++) {
@@ -351,6 +382,13 @@ Stream<List<int>> openAiSseToAnthropicSse(
     'usage': {'output_tokens': (outputChars / 4).ceil()},
   }));
   yield utf8.encode(frame('message_stop', {'type': 'message_stop'}));
+}
+
+String _errorText(Map<String, dynamic> chunk) {
+  final err = chunk['error'];
+  if (err is Map) return (err['message'] ?? jsonEncode(err)).toString();
+  if (err != null) return err.toString();
+  return jsonEncode(chunk);
 }
 
 /// Rough token estimate used by the `/v1/messages/count_tokens` stub.

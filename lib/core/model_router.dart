@@ -512,6 +512,7 @@ class AutoChain {
     int maxCandidates = 12,
     int maxPaid = maxPaidCandidates,
     Set<String>? consented,
+    bool diversify = false,
   }) {
     final usable = <ModelInfo>[];
     final paid = <ModelInfo>[];
@@ -561,6 +562,17 @@ class AutoChain {
       // account) must still get a usable chain.
       ...paid.take(usable.isEmpty ? maxCandidates : maxPaid),
     ];
-    return out.length > maxCandidates ? out.sublist(0, maxCandidates) : out;
+    if (out.length <= maxCandidates) return out;
+    final head = out.sublist(0, maxCandidates);
+    if (!diversify) return head;
+    // Keep one model of every provider that the ranking pushed past the cap:
+    // when the top provider's key / quota dies, the chain must still have
+    // somewhere to switch to instead of failing with "all attempts failed".
+    final represented = {for (final m in head) m.providerId};
+    final extra = <ModelInfo>[];
+    for (final m in out.skip(maxCandidates)) {
+      if (represented.add(m.providerId)) extra.add(m);
+    }
+    return [...head, ...extra];
   }
 }

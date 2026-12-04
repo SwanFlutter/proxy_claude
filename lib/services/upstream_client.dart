@@ -23,7 +23,19 @@ class ModelsOutcome {
 class UpstreamClient {
   UpstreamClient(this._client);
 
-  final http.Client _client;
+  http.Client _client;
+
+  /// Swaps the underlying client — used when the upstream route setting
+  /// (direct / system proxy / custom proxy) changes while the app runs.
+  /// Requests already in flight finish on the old client.
+  void replaceClient(http.Client next) {
+    if (identical(next, _client)) return;
+    _client.close();
+    _client = next;
+  }
+
+  /// Closes the underlying client (provider disposal).
+  void dispose() => _client.close();
   static const defaultTimeout = Duration(seconds: 20);
 
   Map<String, String> _headers(ProviderConfig p, {bool json = false}) {
@@ -179,21 +191,37 @@ class UpstreamClient {
           onTimeout: () => throw TimeoutException(
               'Upstream did not respond within ${timeout.inSeconds}s'),
         );
-    if (resp.statusCode < 200 ||
-        resp.statusCode >= 300 ||
-        p.apiType == ProviderApi.openAiCompatible) {
+    final ok = resp.statusCode >= 200 && resp.statusCode < 300;
+    if (!ok) return resp;
+
+    final isEventStream =
+        (resp.headers['content-type'] ?? '').toLowerCase().contains('event-stream');
+
+    // An upstream that ignores `stream: true` answers 200 with plain JSON.
+    // Re-frame it as SSE so neither the client nor the stream guard sees a
+    // "stream" without a single event (which used to look like a broken one).
+    if (body['stream'] == true && !isEventStream) {
+      final raw = await resp.stream.bytesToString().timeout(timeout);
+      return http.StreamedResponse(
+        jsonBodyToSse(p.apiType, model, raw),
+        resp.statusCode,
+        request: resp.request,
+        headers: _sseHeaders(resp.headers),
+        isRedirect: resp.isRedirect,
+        persistentConnection: resp.persistentConnection,
+        reasonPhrase: resp.reasonPhrase,
+      );
+    }
+
+    if (p.apiType == ProviderApi.openAiCompatible) {
       return resp;
     }
     if (body['stream'] == true) {
-      final headers = Map<String, String>.from(resp.headers)
-        ..remove('content-length')
-        ..remove('content-encoding')
-        ..['content-type'] = 'text/event-stream; charset=utf-8';
       return http.StreamedResponse(
         adaptUpstreamStream(p.apiType, model, resp.stream),
         resp.statusCode,
         request: resp.request,
-        headers: headers,
+        headers: _sseHeaders(resp.headers),
         isRedirect: resp.isRedirect,
         persistentConnection: resp.persistentConnection,
         reasonPhrase: resp.reasonPhrase,
@@ -204,6 +232,21 @@ class UpstreamClient {
     final decoded = jsonDecode(raw);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('Unexpected upstream response payload');
+    }
+    // A 200 that carries an error object (gateways do this) is passed through
+    // untouched so the failover core can classify and fail over on it.
+    if (isErrorObject(decoded)) {
+      return http.StreamedResponse(
+        Stream.value(utf8.encode(raw)),
+        resp.statusCode,
+        request: resp.request,
+        headers: Map<String, String>.from(resp.headers)
+          ..remove('content-length')
+          ..remove('content-encoding'),
+        isRedirect: resp.isRedirect,
+        persistentConnection: resp.persistentConnection,
+        reasonPhrase: resp.reasonPhrase,
+      );
     }
     final converted = decodeUpstreamResponse(p.apiType, model, decoded);
     final headers = Map<String, String>.from(resp.headers)
@@ -219,6 +262,36 @@ class UpstreamClient {
       persistentConnection: resp.persistentConnection,
       reasonPhrase: resp.reasonPhrase,
     );
+  }
+
+  static Map<String, String> _sseHeaders(Map<String, String> original) =>
+      Map<String, String>.from(original)
+        ..remove('content-length')
+        ..remove('content-encoding')
+        ..['content-type'] = 'text/event-stream; charset=utf-8';
+
+  /// Turns a JSON body that arrived on a *streaming* request into chat-style
+  /// SSE: an error object becomes an in-stream error frame (the guard fails
+  /// over on it), anything else is a completion re-framed chunk by chunk.
+  static Stream<List<int>> jsonBodyToSse(
+      ProviderApi api, String model, String raw) {
+    Map<String, dynamic> decoded;
+    try {
+      final d = jsonDecode(raw);
+      if (d is! Map<String, dynamic>) {
+        throw const FormatException('not a JSON object');
+      }
+      decoded = d;
+    } catch (_) {
+      return Stream.value(utf8.encode(
+          'data: ${jsonEncode({
+                'error': {'message': 'Upstream answered a stream request with a non-JSON body: ${snippet(raw)}'},
+              })}\n\n'));
+    }
+    if (isErrorObject(decoded)) {
+      return Stream.value(utf8.encode('data: ${jsonEncode(decoded)}\n\n'));
+    }
+    return completionToSse(decodeUpstreamResponse(api, model, decoded));
   }
 
   static String snippet(String s) => s.length > 300 ? '${s.substring(0, 300)}…' : s;

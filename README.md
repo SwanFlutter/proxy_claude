@@ -12,7 +12,7 @@ A production-ready **Windows desktop app (Flutter)** that runs a **local LLM pro
 - Fetches `/models` from every provider, **detects free models** (`:free` ids, zero pricing, provider free-tier flags) and exposes a merged OpenAI-style `/v1/models`. **Known providers register free models only** — their paid catalogue never enters the pool. A **custom** provider is yours: it registers what it returns or what you declare, free *or* paid (e.g. a gateway with a $5/day credit) — unless you tick the **Free** switch in its dialog: then only the models it currently prices at zero are registered (the table instantly shows just those, e.g. 43 of 676), and new free models keep arriving with every sync while paid ones are skipped, exactly like the built-in presets. Tick **“Use only the models listed above”** to freeze a custom provider to your hand-written list (`/models` is then never called).
 - **Cloudflare Tunnel** integration: auto-downloads `cloudflared.exe`, runs token-based tunnels (your domain) or quick tunnels (`trycloudflare.com`), shows the public URL — **always `https://`** (SSL is terminated at Cloudflare's edge, the local proxy stays plain HTTP). Optional *Connect the tunnel automatically on launch*.
 - **API-key security** on the local proxy (`Authorization: Bearer <key>` or `X-API-Key`) so the tunnel URL is useless without credentials. Use **your own key** (Settings → *Proxy API key* → *Use this key*) or the generated one — that is the bearer token / `X-API-Key` value you hand to clients and Claude Code. The backend starts together with the app (*Start proxy automatically on launch*, on by default) and keeps serving while the window sits in the tray.
-- **Auto-sync + failover**: re-fetches model lists every N minutes (presets up to *Daily*), removes deleted models, adds new free models, and on `401/403/404/408/429/5xx/timeout/network` errors retries the next sibling model → other providers → configured default model.
+- **Auto-sync + failover**: re-fetches model lists every N minutes (presets up to *Daily*), removes deleted models, adds new free models, and on `401/403/404/408/429/5xx/timeout/network` errors retries the next sibling model → other providers → configured default model. The same happens **after HTTP 200 while streaming**: an error object inside the stream, a cut connection or a stalled upstream *before the first content token* is retried on the next model transparently — the client never notices. Once content is flowing the model cannot be swapped any more; a break is then reported as a real error event (never a fake `message_stop`), the model is put on cooldown, and the client's retry lands on the next one. A dead key / deactivated token / exhausted account blocks that provider for the request instead of being blamed on its models, and the `auto` chain always keeps one model of every enabled provider so there is something to switch to.
 - **Self-cleaning model pool**: a model that answers *payment required*, *no longer free*, *no endpoints found / deprecated* — during a real request or during the automatic **health probe** — is **retired**: it leaves routing and `/v1/models` immediately and is held back from the next sync for 24 h (then re-admitted and probed again, so a model that comes back returns on its own). Rate limits / timeouts / 5xx only put a model on a 10-minute cooldown. New models are probed the moment they are discovered, the rest once a day. Account-level errors (quota, billing, bad key) are reported as provider problems and never blamed on the models. Retired models are listed (and restorable) on the Models page.
 - **One virtual model — `auto`**: every model of every connected provider behind a single model id, so no client ever has to choose. By default `auto` **always offers the newest and strongest models first** and walks down to weaker ones only on failure (release date from the provider, else "first seen here", breaks ties between equally strong models). *Smart task routing* is optional (`auto` then starts small for trivial prompts). `auto:strong` / `auto:fast` pin the tier; `<provider>/auto` restricts it to one provider. `/v1/models` is listed in the same order, so a client that just takes the first entry gets the newest strong model.
 - Material 3 UI (dark/light), dashboard, provider manager, model explorer, live logs, system-tray background running.
@@ -37,9 +37,12 @@ lib/
   services/
     settings_service.dart   prefs + secure storage (keys never in prefs)
     upstream_client.dart    OpenAI-compatible client (list models / chat)
+    upstream_http.dart      outbound HTTP client for the selected route (direct / Windows proxy / SOCKS5)
+    connectivity_check.dart probes every provider endpoint through that route (Settings → Test connection)
     model_registry.dart     routing cache, sync diff, retired list, cooldown, persistence
     health_service.dart     one-token probe per model → retire what no longer works for free
     chat_proxy_core.dart    auto + failover chain builder, chat executor (pure, tested)
+    stream_guard.dart       reads an upstream SSE stream up to its first content event, so a dead / erroring stream fails over before the client sees anything
     proxy_server.dart       shelf routes: /health, /v1/models, /v1/chat/completions, /v1/messages
     tunnel_manager.dart     cloudflared locate/download/spawn/health (https URLs)
   state/controllers.dart    Riverpod notifiers (proxy/tunnel/sync/health/settings/Claude Code)
@@ -47,6 +50,8 @@ lib/
 test/
   free_model_filter_test.dart   free detection + model parsing
   failover_test.dart            failover chain + retry behaviour (MockClient)
+  stream_failover_test.dart     streaming failover: in-stream errors / cut / stalled streams, gateway error events, cut-token classification
+  upstream_http_test.dart       proxy URL / Windows proxy parsing, route environment, settings round trip, connectivity check
   auto_router_test.dart         capability tiers, cost order, task routing, `auto`
   health_retire_test.dart       failure classification, retire/restore/cooldown, probe, "newest first"
   widget_test.dart              dashboard state widget tests
@@ -124,6 +129,36 @@ Settings → **Model Health** → *Retire models that stop working for free* (on
 The probe is a one-token `ping` per model: every model that was never probed, and everything else once a day, right after each sync. If **every** model of a provider answers with the same status, that is treated as a provider/account problem and nothing is retired — check the key / plan / base URL instead.
 
 Sync interval presets: 15 min · 30 min · 1 h · 6 h · 12 h · **Daily**. The first sync runs at launch.
+
+### 3c. Upstream connection (filtered providers)
+
+The app talks to OpenRouter, Groq, Gemini, … with Dart's own `HttpClient`, and
+**Dart never reads the proxy configured in Windows** — only `HTTP_PROXY` /
+`HTTPS_PROXY` environment variables. A VPN tool working in *"system proxy"* mode
+therefore unblocks the browser but **not** this app, which keeps connecting
+directly and fails wherever that route is filtered (the model sync then reports
+"Timed out" / "connection failed" for exactly those providers).
+
+Settings → **Upstream Connection** fixes that:
+
+| Route | Meaning |
+|---|---|
+| *Direct connection* | plain internet (default; a VPN in **TUN mode** or on the router already covers this) |
+| *Windows system proxy* | use whatever Windows is configured with (Settings → Network → Proxy), read from the registry |
+| *Custom proxy* | `http://127.0.0.1:10809`, `http://user:pass@host:port` or `socks5://127.0.0.1:10808` |
+
+The route applies to everything the app sends out: model sync, chat
+requests, health probes, the cloudflared download and the `HTTPS_PROXY`
+environment of the cloudflared process. Switching it re-wires the running
+proxy in place — the server is not restarted. **Test connection** probes every
+provider's `/models` endpoint through the selected route and lists ✓/✗ with
+latency, so you can see in one glance which providers your route lets through.
+An invalid proxy never falls back to a direct connection silently (that would
+leak traffic around the tunnel you chose): requests fail with a clear message instead.
+
+Note that a provider can also refuse an exit country by its own policy
+("unsupported country / region", HTTP 403) — that is not a local filter; the
+failover chain blocks that provider for the request and moves on to the next one.
 
 ### 4. Use the proxy
 
@@ -222,6 +257,11 @@ set all four variables to plain `auto` and let the classifier do everything.
 - `claude_proxy_env.bat` shows the environment-variable route for a single shell.
 - Context-overflow 400s (small free models vs Claude Code's big system prompt) are
   treated as model-specific and retried on the next failover candidate.
+- A model that dies **mid-answer** (cut token, reset connection, quota error
+  delivered inside the stream) does not end the session: before the first
+  token the proxy silently switches to the next model; after the first token
+  Claude Code receives a retryable `overloaded_error`, the broken model is put
+  on cooldown, and the automatic retry is routed to the next one.
 
 ### 6. Security notes
 
