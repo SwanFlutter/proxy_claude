@@ -354,10 +354,28 @@ void main() {
     }
 
     Future<ChatOutcome> run(ChatProxyCore core) => core.chat(
-      {'model': 'm1', 'stream': true},
+      {'model': 'auto', 'stream': true},
       connectTimeout: const Duration(seconds: 5),
       bodyTimeout: const Duration(seconds: 5),
     );
+
+    test('an explicitly selected model is never swapped out', () async {
+      final out = await coreWith(
+        () => _bytes([
+          _sse({
+            'error': {'message': 'Rate limit reached', 'code': 429},
+          }),
+        ]),
+      ).chat(
+        {'model': 'm1', 'stream': true},
+        connectTimeout: const Duration(seconds: 5),
+        bodyTimeout: const Duration(seconds: 5),
+      );
+      expect(out.statusCode, 502,
+          reason: 'the client selected m1 — no other model may answer');
+      expect(out.stream, isNull);
+      expect(seenModels, ['m1']);
+    });
 
     test(
       '200 + in-stream rate limit → next model serves, client sees only it',
@@ -486,7 +504,7 @@ void main() {
         logs: logs,
       );
       final out = await core.chat(
-        {'model': 'm1', 'stream': false},
+        {'model': 'auto', 'stream': false},
         connectTimeout: const Duration(seconds: 5),
         bodyTimeout: const Duration(seconds: 5),
       );

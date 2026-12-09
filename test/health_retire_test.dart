@@ -423,7 +423,8 @@ void main() {
           autoRetire: () => retire,
         );
 
-    test('a model answering "No endpoints found" is retired and the next one serves', () async {
+    test('a model answering "No endpoints found" is retired, never replaced',
+        () async {
       registry.replaceProviderModels('p1', [_m('gone:free', 'p1'), _m('fine:free', 'p1')]);
       final seen = <String>[];
       final client = MockClient.streaming((req, bodyStream) async {
@@ -441,11 +442,21 @@ void main() {
         bodyTimeout: const Duration(seconds: 5),
       );
 
-      expect(out.statusCode, 200);
-      expect(out.modelId, 'fine:free');
-      expect(seen, ['gone:free', 'fine:free']);
+      expect(out.statusCode, 502,
+          reason: 'the client asked for gone:free — nothing else may answer');
+      expect(seen, ['gone:free']);
       expect(registry.resolveAny('gone:free'), isNull);
       expect(registry.isRetired('p1', 'gone:free'), isTrue);
+
+      // …and auto routing stops offering it.
+      final auto = await core(client).chat(
+        {'model': 'auto', 'stream': false, 'messages': [{'role': 'user', 'content': 'hi'}]},
+        connectTimeout: const Duration(seconds: 5),
+        bodyTimeout: const Duration(seconds: 5),
+      );
+      expect(auto.statusCode, 200);
+      expect(auto.modelId, 'fine:free');
+      expect(seen, ['gone:free', 'fine:free']);
       expect(registry.find('p1', 'fine:free')!.lastFailureReason, isNull);
     });
 
@@ -461,7 +472,7 @@ void main() {
         connectTimeout: const Duration(seconds: 5),
         bodyTimeout: const Duration(seconds: 5),
       );
-      expect(out.statusCode, 200);
+      expect(out.statusCode, 502);
       expect(registry.resolveAny('gone:free'), isNotNull);
       expect(registry.find('p1', 'gone:free')!.lastFailureReason, contains('404'));
     });

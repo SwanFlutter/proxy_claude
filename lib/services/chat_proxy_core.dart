@@ -112,15 +112,103 @@ List<FailoverCandidate> buildAutoChain({
   return chain;
 }
 
+/// How a client-supplied model name resolves against the routing pool.
+class ModelLookup {
+  /// The requested name, Claude Code's `[1m]` suffix stripped.
+  final String requested;
+
+  /// The model id without a `<providerId>/` prefix.
+  final String alias;
+
+  /// Provider pinned by a `<providerId>/` prefix, if any.
+  final ProviderConfig? provider;
+
+  /// Every model of an **enabled** provider whose upstream id is [alias].
+  final List<ModelInfo> matches;
+
+  const ModelLookup({
+    required this.requested,
+    required this.alias,
+    required this.provider,
+    required this.matches,
+  });
+
+  /// The virtual router should handle it (`auto`, `auto:strong`, `<p>/auto` …).
+  bool get isAuto => matches.isEmpty && AutoModel.matches(alias);
+
+  /// Neither a known model nor an auto alias.
+  bool get isUnknown => matches.isEmpty && !isAuto;
+}
+
+/// Resolves [requested] against the pool.
+///
+/// Order matters, because both forms contain a slash:
+///  1. **exact upstream id** — `openai/gpt-4o` on OpenRouter is a model id,
+///     never "model `gpt-4o` of the provider called `openai`";
+///  2. **`<providerId>/<modelId>`** — pins one provider. This is how
+///     `/v1/models` advertises an id that several providers share, so every
+///     provider's copy stays independently selectable.
+///
+/// A real model always wins over the virtual one (a provider could literally
+/// expose a model called `auto`).
+ModelLookup lookupModel({
+  required List<ModelInfo> models,
+  required List<ProviderConfig> providers,
+  required String requested,
+}) {
+  // Claude Code appends a `[1m]` context-window suffix to model names
+  // (e.g. "model:free[1m]") — strip it for exact registry matching.
+  final name = requested.trim().replaceFirst(RegExp(r'\[\d+m\]$'), '');
+
+  ProviderConfig? byId(String id) {
+    for (final p in providers) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+
+  final exact = <ModelInfo>[
+    for (final m in models)
+      if (m.id == name && byId(m.providerId) != null) m,
+  ];
+  if (exact.isNotEmpty) {
+    return ModelLookup(
+        requested: name, alias: name, provider: null, matches: exact);
+  }
+
+  final slash = name.indexOf('/');
+  if (slash > 0) {
+    final pinned = byId(name.substring(0, slash));
+    if (pinned != null) {
+      final rest = name.substring(slash + 1);
+      return ModelLookup(
+        requested: name,
+        alias: rest,
+        provider: pinned,
+        matches: <ModelInfo>[
+          for (final m in models)
+            if (m.providerId == pinned.id && m.id == rest) m,
+        ],
+      );
+    }
+  }
+
+  return ModelLookup(
+      requested: name, alias: name, provider: null, matches: const []);
+}
+
 /// Resolves [requestedModel] into an ordered candidate chain.
 ///
-/// Concrete model (unchanged behaviour):
-///  1. primary — the requested model (optionally `providerId/modelId`)
-///  2. up to 2 same-provider siblings (free models first)
-///  3. one fallback model per remaining enabled provider (free first)
-///  4. the configured default model as a last resort
+/// **Explicit model** (`gpt-4o`, or `p2/gpt-4o` to pin one provider): the
+/// request is answered by that model and nothing else. Every enabled provider
+/// exposing the id is a candidate (a pinned id only ever uses its own
+/// provider), but a *different* model — or another provider's key for a pinned
+/// id — is never substituted: picking another model in the client has to
+/// change what answers. Failover across models is what the virtual `auto`
+/// model is for.
 ///
-/// Virtual `auto` model, or a model that is not in the cache any more:
+/// **Virtual `auto` model** (`auto`, `auto:strong`, `auto:fast`,
+/// `<provider>/auto`) and **unknown names** (a stale client model name):
 ///  → [buildAutoChain] with a tier chosen by smart routing (or forced by the
 ///    alias), so **all providers' models stay reachable without the client
 ///    having to pick one**.
@@ -135,8 +223,8 @@ ChainResult buildChain({
   Map<String, dynamic>? requestBody,
 
   /// Models currently cooling down (repeated rate limits / timeouts). They
-  /// are skipped for *auto* routing and fallbacks; an explicitly requested
-  /// model is still honoured.
+  /// are skipped for *auto* routing; an explicitly requested model is still
+  /// honoured (only sorted behind its healthy copies).
   Set<String>? skipKeys,
 }) {
   final chain = <FailoverCandidate>[];
@@ -157,50 +245,35 @@ ChainResult buildChain({
     chain.add(FailoverCandidate(p, m));
   }
 
-  int freeFirst(ModelInfo a, ModelInfo b) {
-    final f = (b.isFree ? 1 : 0) - (a.isFree ? 1 : 0);
-    if (f != 0) return f;
-    return a.id.compareTo(b.id);
-  }
-
   bool skipped(ModelInfo m) => skipKeys?.contains(m.key) ?? false;
 
-  var bare = requestedModel.trim();
-  // Claude Code appends a `[1m]` context-window suffix to model names
-  // (e.g. "model:free[1m]") — strip it for exact registry matching.
-  bare = bare.replaceFirst(RegExp(r'\[\d+m\]$'), '');
-  ProviderConfig? forced;
-  final slash = bare.indexOf('/');
-  if (slash > 0) {
-    final maybeProvider = providerById(bare.substring(0, slash));
-    if (maybeProvider != null) {
-      forced = maybeProvider;
-      bare = bare.substring(slash + 1);
+  final lookup =
+      lookupModel(models: models, providers: providers, requested: requestedModel);
+  final bare = lookup.alias;
+  final forced = lookup.provider;
+
+  if (lookup.matches.isNotEmpty) {
+    // Explicit selection: exactly the requested model, on the provider(s) that
+    // expose it. Provider order decides who answers first; a copy that is
+    // cooling down goes last but is never dropped.
+    final order = <String, int>{
+      for (var i = 0; i < providers.length; i++) providers[i].id: i,
+    };
+    final candidates = [...lookup.matches]..sort((a, b) {
+      final cool = (skipped(a) ? 1 : 0).compareTo(skipped(b) ? 1 : 0);
+      if (cool != 0) return cool;
+      return (order[a.providerId] ?? providers.length)
+          .compareTo(order[b.providerId] ?? providers.length);
+    });
+    for (final m in candidates) {
+      final p = providerById(m.providerId);
+      if (p != null) chain.add(FailoverCandidate(p, m));
     }
+    return ChainResult(chain: chain);
   }
 
-  // A real model always wins over the virtual one (a provider could literally
-  // expose a model called "auto").
-  ModelInfo? primary;
-  if (bare.isNotEmpty && !AutoModel.matches(bare)) {
-    for (final m in models) {
-      if (m.id == bare) {
-        primary = m;
-        break;
-      }
-    }
-    if (primary == null && forced != null) {
-      for (final m in models) {
-        if (m.providerId == forced.id && m.id == bare) {
-          primary = m;
-          break;
-        }
-      }
-    }
-  }
-
-  final wantsAuto = primary == null && AutoModel.matches(bare);
-  final unknownModel = primary == null && !wantsAuto;
+  final wantsAuto = lookup.isAuto;
+  final unknownModel = lookup.isUnknown;
 
   if (wantsAuto || (unknownModel && (defaultModel == null || defaultModel.isEmpty))) {
     // Virtual model (and unknown models without a configured default):
@@ -243,87 +316,40 @@ ChainResult buildChain({
     );
   }
 
-  // Resolve the configured default model once. It is treated as a known-good
-  // preferred fallback and tried immediately after the primary (or first when
-  // the requested model is unknown), BEFORE alphabetical free siblings — many
-  // of which are deprecated on OpenRouter and would otherwise waste attempts.
-  ModelInfo? defaultInfo;
-  ProviderConfig? defaultProv;
-  if (defaultModel != null && defaultModel.isNotEmpty) {
-    for (final m in models) {
-      if (m.id == defaultModel) {
-        defaultInfo = m;
-        defaultProv = providerById(m.providerId);
-        break;
-      }
-    }
+  // Unknown model with a configured default: known-good default first, then
+  // the smart auto chain behind it (so a stale Claude Code model name still
+  // reaches every provider instead of 404-ing). Resolved with the same rules
+  // as a request, so a `<providerId>/<modelId>` default stays pinned.
+  final defaultLookup = lookupModel(
+      models: models, providers: providers, requested: defaultModel ?? '');
+  if (defaultLookup.matches.isNotEmpty) {
+    final first = defaultLookup.matches.first;
+    final p = providerById(first.providerId);
+    if (p != null) push(p, first);
   }
-
-  if (unknownModel) {
-    // Unknown model with a configured default: known-good default first, then
-    // the smart auto chain behind it (so a stale Claude Code model name still
-    // reaches every provider instead of 404-ing).
-    if (defaultInfo != null && defaultProv != null) push(defaultProv, defaultInfo);
-    cap = autoMaxCandidates;
-    final plan = smartTaskRouting && requestBody != null
-        ? TaskRouter.assess(requestBody)
-        : const AutoPlan(
-            complexity: TaskComplexity.complex,
-            targetTier: ModelTier.strong,
-            reason: 'smart routing off — strongest first',
-          );
-    for (final c in buildAutoChain(
-      models: models,
-      providers: providers,
-      targetTier: plan.targetTier,
-      forcedProvider: forced,
-      maxCandidates: autoMaxCandidates,
-      skipKeys: skipKeys,
-    )) {
-      push(c.provider, c.model);
-    }
-    return ChainResult(
-      chain: chain,
-      auto: AutoDecision(
-          targetTier: plan.targetTier, tierForced: false, plan: plan),
-    );
+  cap = autoMaxCandidates;
+  final plan = smartTaskRouting && requestBody != null
+      ? TaskRouter.assess(requestBody)
+      : const AutoPlan(
+          complexity: TaskComplexity.complex,
+          targetTier: ModelTier.strong,
+          reason: 'smart routing off — strongest first',
+        );
+  for (final c in buildAutoChain(
+    models: models,
+    providers: providers,
+    targetTier: plan.targetTier,
+    forcedProvider: forced,
+    maxCandidates: autoMaxCandidates,
+    skipKeys: skipKeys,
+  )) {
+    push(c.provider, c.model);
   }
-
-  if (primary != null) {
-    final prim = primary;
-    final pp = providerById(prim.providerId) ?? forced;
-    if (pp != null) push(pp, prim);
-
-    // Preferred known-good fallback right after the primary.
-    if (defaultInfo != null && defaultProv != null) push(defaultProv, defaultInfo);
-
-    final siblings = models
-        .where((m) =>
-            m.providerId == prim.providerId && m.id != prim.id && !skipped(m))
-        .toList()
-      ..sort(freeFirst);
-    for (final m in siblings.take(2)) {
-      final p2 = providerById(m.providerId);
-      if (p2 != null) push(p2, m);
-    }
-  } else if (defaultInfo != null && defaultProv != null) {
-    // Unknown requested model: start from the preferred default.
-    push(defaultProv, defaultInfo);
-  }
-
-  // One fallback per remaining enabled provider, regardless of the candidate
-  // cap: a request must not fail only because the first few providers' free
-  // quotas are exhausted. (The cap keeps the *same-provider* fan-out small.)
-  for (final p in providers) {
-    if (primary != null && p.id == primary.providerId) continue;
-    final own = models
-        .where((m) => m.providerId == p.id && !skipped(m))
-        .toList()
-      ..sort(freeFirst);
-    if (own.isNotEmpty) push(p, own.first, force: true);
-  }
-
-  return ChainResult(chain: chain);
+  return ChainResult(
+    chain: chain,
+    auto: AutoDecision(
+        targetTier: plan.targetTier, tierForced: false, plan: plan),
+  );
 }
 
 /// Backwards-compatible helper: just the candidate list.

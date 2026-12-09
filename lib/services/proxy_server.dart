@@ -203,32 +203,48 @@ class ProxyServer {
     // client that simply takes the first entry gets the newest strong model.
     models = [...models]..sort(ModelCapability.compareForListing);
 
+    // An id that several providers expose (`gpt-4o` on three gateways) is
+    // advertised as `<providerId>/<id>` so each provider's copy stays
+    // independently selectable — otherwise the client sees one entry and the
+    // first provider silently answers for all of them.
+    final enabledIds = {for (final p in settings.enabledProviders) p.id};
+    final idUsage = registry.idUsage(providerIds: enabledIds);
+
     return _jsonResponse(200, {
       'object': 'list',
       'data': [
         ...virtual,
         for (final m in models)
-          {
-            'id': m.id,
-            'object': 'model',
-            'created': nowSec,
-            'owned_by': m.providerName,
-            // Claude Code's gateway model discovery only accepts a model when
-            // it maps to an Anthropic family tier. Tagging every served model
-            // with a tier makes non-Claude models (Gemma, Nemotron, …) usable
-            // and selectable in Claude Code instead of "no usable models".
-            'anthropic_family_tier': _familyTier(m.id),
-            'display_name': m.displayName ?? m.id,
-            if (m.contextLength != null) 'max_input_tokens': m.contextLength,
-            'llm_proxy': {
-              'provider_id': m.providerId,
-              'free': m.isFree,
-              'context_length': m.contextLength,
-              'auto_tier': ModelCapability.tier(m).label,
-              if (m.created != null) 'created': m.created,
-              'cooling_down': registry.isCoolingDown(m.key),
-            },
-          }
+          () {
+            final address = registry.addressOf(m, usage: idUsage);
+            final qualified = address != m.id;
+            return {
+              'id': address,
+              'object': 'model',
+              'created': nowSec,
+              'owned_by': m.providerName,
+              // Claude Code's gateway model discovery only accepts a model when
+              // it maps to an Anthropic family tier. Tagging every served model
+              // with a tier makes non-Claude models (Gemma, Nemotron, …) usable
+              // and selectable in Claude Code instead of "no usable models".
+              'anthropic_family_tier': _familyTier(m.id),
+              'display_name': qualified
+                  ? '${m.providerName} · ${m.displayName ?? m.id}'
+                  : (m.displayName ?? m.id),
+              if (m.contextLength != null)
+                'max_input_tokens': m.contextLength,
+              'llm_proxy': {
+                'provider_id': m.providerId,
+                'model_id': m.id,
+                'qualified': qualified,
+                'free': m.isFree,
+                'context_length': m.contextLength,
+                'auto_tier': ModelCapability.tier(m).label,
+                if (m.created != null) 'created': m.created,
+                'cooling_down': registry.isCoolingDown(m.key),
+              },
+            };
+          }(),
       ],
     });
   }

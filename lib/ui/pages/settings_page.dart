@@ -234,13 +234,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     // make sure the currently-selected default is always present exactly once.
     // Otherwise DropdownButton asserts when the model list is still loading
     // (empty) or contains duplicate ids ("exactly one item with value …").
+    // An id several providers share is addressed as `<providerId>/<id>`, so
+    // each provider's copy can be picked on its own.
+    final enabledIds = {for (final p in svc.enabledProviders) p.id};
+    final idUsage = registry.idUsage(providerIds: enabledIds);
     final seenIds = <String>{};
     final defaultModelItems = <DropdownMenuItem<String?>>[
       const DropdownMenuItem(value: null, child: Text('None')),
     ];
     for (final m in models) {
-      if (seenIds.add(m.id)) {
-        defaultModelItems.add(DropdownMenuItem(value: m.id, child: Text(m.id)));
+      final address = registry.addressOf(m, usage: idUsage);
+      if (seenIds.add(address)) {
+        defaultModelItems.add(DropdownMenuItem(
+          value: address,
+          child: Text(address == m.id ? m.id : '${m.providerName} · ${m.id}'),
+        ));
       }
     }
     final dm = s.defaultModel;

@@ -145,6 +145,29 @@ class ModelRegistry {
     return null;
   }
 
+  /// How many providers currently expose each model id — optionally limited to
+  /// [providerIds] (e.g. the enabled ones, which are the only ones routing can
+  /// reach).
+  Map<String, int> idUsage({Set<String>? providerIds}) {
+    final usage = <String, int>{};
+    for (final m in _byKey.values) {
+      if (providerIds != null && !providerIds.contains(m.providerId)) continue;
+      usage[m.id] = (usage[m.id] ?? 0) + 1;
+    }
+    return usage;
+  }
+
+  /// The name a client must send to reach **exactly** [m].
+  ///
+  /// While an upstream id is unique it is served as-is. As soon as a second
+  /// provider exposes the same id (`gpt-4o` on three gateways), the copies are
+  /// addressed as `<providerId>/<id>` so every provider's model stays
+  /// independently selectable instead of one provider silently winning.
+  String addressOf(ModelInfo m, {Set<String>? providerIds, Map<String, int>? usage}) {
+    final count = (usage ?? idUsage(providerIds: providerIds))[m.id] ?? 0;
+    return count > 1 ? '${m.providerId}/${m.id}' : m.id;
+  }
+
   List<ModelInfo> forProvider(String providerId) =>
       snapshot.where((m) => m.providerId == providerId).toList();
 

@@ -1,0 +1,175 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+
+import 'package:proxy_claude/models/model_info.dart';
+import 'package:proxy_claude/models/provider_config.dart';
+import 'package:proxy_claude/models/settings.dart';
+import 'package:proxy_claude/services/chat_proxy_core.dart';
+import 'package:proxy_claude/services/log_service.dart';
+import 'package:proxy_claude/services/model_registry.dart';
+import 'package:proxy_claude/services/proxy_server.dart';
+import 'package:proxy_claude/services/settings_service.dart';
+import 'package:proxy_claude/services/upstream_client.dart';
+
+ModelInfo _m(String id, String pid, String pname) => ModelInfo(
+      id: id,
+      providerId: pid,
+      providerName: pname,
+      isFree: true,
+      lastSeen: DateTime.now(),
+    );
+
+ProviderConfig _p(String id, String name) => ProviderConfig(
+      id: id,
+      name: name,
+      preset: ProviderPreset.custom,
+      baseUrl: 'http://$id/v1',
+      modelsPath: '/models',
+      chatPath: '/chat/completions',
+      enabled: true,
+      assumeAllFree: true,
+      apiKey: 'key-$id',
+    );
+
+void main() {
+  late ProxyServer server;
+  late ModelRegistry registry;
+  late LogService logs;
+  late SettingsService settings;
+  late List<Map<String, dynamic>> sent;
+
+  setUp(() async {
+    logs = LogService();
+    registry = ModelRegistry(logs, cacheDir: Directory.systemTemp.path);
+    // Two gateways exposing the *same* model id, plus one unique id.
+    registry.replaceProviderModels(
+        'p1', [_m('gpt-4o', 'p1', 'Gateway One'), _m('solo', 'p1', 'Gateway One')]);
+    registry.replaceProviderModels('p2', [_m('gpt-4o', 'p2', 'Gateway Two')]);
+
+    settings = SettingsService()
+      ..providers = [_p('p1', 'Gateway One'), _p('p2', 'Gateway Two')]
+      ..appSettings = const AppSettings(requireAuth: false, showFreeOnly: false)
+      ..localApiKey = 'local';
+
+    sent = [];
+    final upstream = MockClient.streaming((req, bodyStream) async {
+      final body =
+          jsonDecode(await bodyStream.bytesToString()) as Map<String, dynamic>;
+      sent.add({
+        'auth': req.headers['authorization'] ?? '',
+        'model': body['model'],
+        'host': req.url.host,
+      });
+      return http.StreamedResponse(
+        Stream.value(utf8.encode(jsonEncode({
+          'id': 'ok',
+          'model': body['model'],
+          'choices': [
+            {
+              'message': {'role': 'assistant', 'content': 'hi'},
+              'finish_reason': 'stop',
+            }
+          ],
+        }))),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+
+    server = ProxyServer(
+      logs: logs,
+      core: ChatProxyCore(
+        registry: registry,
+        enabledProviders: () => settings.enabledProviders,
+        defaultModel: () => settings.appSettings.defaultModel,
+        upstream: UpstreamClient(upstream),
+        logs: logs,
+      ),
+      settings: settings,
+      registry: registry,
+    );
+    await server.start(host: '127.0.0.1', port: 0);
+  });
+
+  tearDown(() async => server.stop());
+
+  Uri url(String path) => Uri.parse('http://127.0.0.1:${server.boundPort}$path');
+
+  test('/v1/models serves every provider copy of a shared id', () async {
+    final res = await http.get(url('/v1/models'));
+    expect(res.statusCode, 200);
+
+    final ids = ((jsonDecode(res.body) as Map)['data'] as List)
+        .map((e) => (e as Map)['id'] as String)
+        .toList();
+    expect(ids, containsAll(['p1/gpt-4o', 'p2/gpt-4o', 'solo']));
+    expect(ids.toSet().length, ids.length, reason: 'ids must be unique');
+    expect(ids, isNot(contains('gpt-4o')),
+        reason: 'an ambiguous bare id must not be offered');
+  });
+
+  test('each advertised id reaches its own provider, key and upstream id',
+      () async {
+    for (final entry in {'p1/gpt-4o': 'key-p1', 'p2/gpt-4o': 'key-p2'}.entries) {
+      sent.clear();
+      final res = await http.post(
+        url('/v1/chat/completions'),
+        headers: {'content-type': 'application/json'},
+        body: jsonEncode({
+          'model': entry.key,
+          'stream': false,
+          'messages': [
+            {'role': 'user', 'content': 'hi'}
+          ],
+        }),
+      );
+
+      expect(res.statusCode, 200, reason: entry.key);
+      expect(sent.single['auth'], 'Bearer ${entry.value}');
+      expect(sent.single['host'], entry.key.split('/').first);
+      expect(sent.single['model'], 'gpt-4o',
+          reason: 'the upstream must receive the raw id, never the address');
+      expect(res.headers['x-proxy-provider'], entry.key.split('/').first);
+    }
+  });
+
+  test('the Anthropic endpoint honours a provider-pinned id too', () async {
+    final res = await http.post(
+      url('/v1/messages'),
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({
+        'model': 'p2/gpt-4o',
+        'max_tokens': 16,
+        'messages': [
+          {'role': 'user', 'content': 'hi'}
+        ],
+      }),
+    );
+
+    expect(res.statusCode, 200);
+    expect(sent.single['auth'], 'Bearer key-p2');
+    expect(sent.single['model'], 'gpt-4o');
+    expect((jsonDecode(res.body) as Map)['model'], 'p2/gpt-4o');
+  });
+
+  test('a vendor-prefixed upstream id is not mistaken for a provider prefix',
+      () async {
+    registry.replaceProviderModels(
+        'p2', [_m('gpt-4o', 'p2', 'Gateway Two'), _m('openai/gpt-4o', 'p2', 'Gateway Two')]);
+
+    sent.clear();
+    final res = await http.post(
+      url('/v1/chat/completions'),
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({'model': 'openai/gpt-4o', 'stream': false}),
+    );
+
+    expect(res.statusCode, 200);
+    expect(sent.single['model'], 'openai/gpt-4o');
+    expect(res.headers['x-proxy-provider'], 'p2');
+  });
+}

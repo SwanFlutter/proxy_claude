@@ -346,6 +346,12 @@ class _ModelTile extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final registry = ref.read(registryProvider);
+    final enabledIds = {
+      for (final p in ref.read(providersProvider))
+        if (p.enabled) p.id,
+    };
+    // What a client has to send to reach exactly this provider's copy.
+    final address = registry.addressOf(model, providerIds: enabledIds);
     final cooling = registry.isCoolingDown(model.key);
     final lastProbe = model.lastProbeAt;
     return ListTile(
@@ -385,7 +391,7 @@ class _ModelTile extends ConsumerWidget {
             onSelected: (v) {
               switch (v) {
                 case 'copy':
-                  copyToClipboard(context, model.id, 'Model ID');
+                  copyToClipboard(context, address, 'Model ID');
                   break;
                 case 'default':
                   ref
@@ -393,9 +399,9 @@ class _ModelTile extends ConsumerWidget {
                       .update(
                         ref
                             .read(settingsNotifierProvider)
-                            .copyWith(defaultModel: model.id),
+                            .copyWith(defaultModel: address),
                       );
-                  showSnack(context, 'Default failover model → ${model.id}');
+                  showSnack(context, 'Default failover model → $address');
                   break;
               }
             },
