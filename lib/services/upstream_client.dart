@@ -162,6 +162,17 @@ class UpstreamClient {
     return out;
   }
 
+  /// The exact chat endpoint a request to [p] goes to (shown in test
+  /// results so a failure is reproducible with curl).
+  static String chatUrl(ProviderConfig p) {
+    final path = p.chatPath.trim().isEmpty ||
+            (p.apiType != ProviderApi.openAiCompatible &&
+                p.chatPath.trim() == ProviderApi.openAiCompatible.defaultChatPath)
+        ? p.apiType.defaultChatPath
+        : p.chatPath;
+    return joinUrl(p.baseUrl, path);
+  }
+
   /// Sends an OpenAI-compatible chat completion. Returns the raw streamed
   /// response so callers can pipe SSE straight through or buffer JSON.
   /// The `model` field of [body] is overwritten with [model].
@@ -172,12 +183,7 @@ class UpstreamClient {
     http.Client? client,
     Duration timeout = const Duration(seconds: 90),
   }) async {
-    final path = p.chatPath.trim().isEmpty ||
-            (p.apiType != ProviderApi.openAiCompatible &&
-                p.chatPath.trim() == ProviderApi.openAiCompatible.defaultChatPath)
-        ? p.apiType.defaultChatPath
-        : p.chatPath;
-    final url = joinUrl(p.baseUrl, path);
+    final url = chatUrl(p);
     final requestHeaders = _headers(p, json: true);
     if (body['stream'] == true) {
       requestHeaders.removeWhere((name, _) => name.toLowerCase() == 'accept');

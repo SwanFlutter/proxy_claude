@@ -1,7 +1,7 @@
 name: proxy_claude
 description: "LLM Proxy Hub — local LLM proxy & model manager for Windows with Cloudflare Tunnel support."
 publish_to: 'none'
-version: 3.1.0
+version: 4.0.0
 
 environment:
   sdk: ^3.13.5
@@ -12,7 +12,7 @@ dependencies:
   cupertino_icons: ^2.0.0
 
   # Networking
-  http: ^1.6.0
+  http: ^1.7.0
 
   # Embedded local proxy server (shelf includes the shelf_io server library)
   shelf: ^1.4.3
@@ -36,7 +36,7 @@ dependencies:
   # is deprecated in favour of the standalone `material_ui` package, which is
   # also what `flutter create` emits now. Pinned so the SDK's bundled material
   # and this package can never drift into two separate class hierarchies.
-  material_ui: ^1.12.0
+  material_ui: ^1.13.0
   socks5_proxy: ^2.1.2
 
 dev_dependencies:

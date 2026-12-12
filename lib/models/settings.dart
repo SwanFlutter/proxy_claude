@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'claude_prefs.dart';
+
 enum TunnelMode { token, quick }
 
 /// How the app's own outbound traffic (model lists, chat, health probes,
@@ -123,6 +125,10 @@ class AppSettings {
   /// Empty = `%USERPROFILE%\.claude\settings.json`.
   final String claudeCodePath;
 
+  // ── Claude models tab ──────────────────────────────────────────────────────
+  /// Approval + "what answers behind this name" per Claude model.
+  final ClaudeModelSettings claudeModels;
+
   const AppSettings({
     this.port = 8080,
     this.bindLan = false,
@@ -147,6 +153,7 @@ class AppSettings {
     this.claudeCodeKeepInSync = true,
     this.claudeCodeAutoModels = true,
     this.claudeCodePath = '',
+    this.claudeModels = const ClaudeModelSettings(),
     this.upstreamRoute = UpstreamRoute.direct,
     this.upstreamProxyUrl = '',
   });
@@ -181,6 +188,7 @@ class AppSettings {
     bool? claudeCodeKeepInSync,
     bool? claudeCodeAutoModels,
     String? claudeCodePath,
+    ClaudeModelSettings? claudeModels,
     UpstreamRoute? upstreamRoute,
     String? upstreamProxyUrl,
   }) =>
@@ -212,6 +220,7 @@ class AppSettings {
         claudeCodeAutoModels:
             claudeCodeAutoModels ?? this.claudeCodeAutoModels,
         claudeCodePath: claudeCodePath ?? this.claudeCodePath,
+        claudeModels: claudeModels ?? this.claudeModels,
         upstreamRoute: upstreamRoute ?? this.upstreamRoute,
         upstreamProxyUrl: upstreamProxyUrl ?? this.upstreamProxyUrl,
       );
@@ -241,6 +250,7 @@ class AppSettings {
         'claudeCodeKeepInSync': claudeCodeKeepInSync,
         'claudeCodeAutoModels': claudeCodeAutoModels,
         'claudeCodePath': claudeCodePath,
+        'claudeModels': claudeModels.toJson(),
         'upstreamRoute': upstreamRoute.index,
         'upstreamProxyUrl': upstreamProxyUrl,
       };
@@ -281,6 +291,10 @@ class AppSettings {
       claudeCodeKeepInSync: (j['claudeCodeKeepInSync'] ?? true) as bool,
       claudeCodeAutoModels: (j['claudeCodeAutoModels'] ?? true) as bool,
       claudeCodePath: (j['claudeCodePath'] ?? '') as String,
+      claudeModels: j['claudeModels'] is Map
+          ? ClaudeModelSettings.fromJson(
+              (j['claudeModels'] as Map).cast<String, dynamic>())
+          : const ClaudeModelSettings(),
       upstreamRoute: UpstreamRoute
           .values[((j['upstreamRoute'] as num?)?.toInt() ?? 0).clamp(0, 2)],
       upstreamProxyUrl: (j['upstreamProxyUrl'] ?? '') as String,

@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../state/controllers.dart';
 import 'pages/chat_page.dart';
+import 'pages/claude_page.dart';
 import 'pages/dashboard_page.dart';
 import 'pages/logs_page.dart';
 import 'pages/models_page.dart';
@@ -23,6 +24,7 @@ class _AppShellState extends ConsumerState<AppShell> {
     (icon: Icons.speed_outlined, selected: Icons.speed, label: 'Dashboard'),
     (icon: Icons.dns_outlined, selected: Icons.dns, label: 'Providers'),
     (icon: Icons.memory_outlined, selected: Icons.memory, label: 'Models'),
+    (icon: Icons.psychology_outlined, selected: Icons.psychology, label: 'Claude'),
     (icon: Icons.chat_outlined, selected: Icons.chat, label: 'Chat'),
     (icon: Icons.receipt_long_outlined, selected: Icons.receipt_long, label: 'Logs'),
     (icon: Icons.tune_outlined, selected: Icons.tune, label: 'Settings'),
@@ -99,6 +101,7 @@ class _AppShellState extends ConsumerState<AppShell> {
                 DashboardPage(),
                 ProvidersPage(),
                 ModelsPage(),
+                ClaudePage(),
                 ChatPage(),
                 LogsPage(),
                 SettingsPage(),

@@ -5,6 +5,7 @@ import '../../models/model_info.dart';
 import '../../models/provider_config.dart';
 import '../../state/chat_controller.dart';
 import '../../state/controllers.dart';
+import '../widgets/common.dart';
 
 class ChatPage extends ConsumerStatefulWidget {
   const ChatPage({super.key});
@@ -245,6 +246,11 @@ class _ChatPageState extends ConsumerState<ChatPage> {
               ),
             ),
 
+          if (chat.lastTest != null) ...[
+            const SizedBox(height: 8),
+            _TestReportCard(report: chat.lastTest!),
+          ],
+
           const SizedBox(height: 12),
 
           // ── Messages ────────────────────────────────────────────────────────
@@ -429,11 +435,131 @@ class _MessageBubble extends StatelessWidget {
                         ),
                       ),
                     ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: IconButton(
+                      tooltip: 'Copy message',
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 14,
+                      icon: Icon(Icons.copy_all_outlined,
+                          color: fg.withValues(alpha: 0.55)),
+                      onPressed: () => copyToClipboard(
+                          context, message.content, 'Message'),
+                    ),
+                  ),
                 ],
               ),
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Full result of the last model / provider test: every detail on screen and
+/// one button that copies the whole report as plain text.
+class _TestReportCard extends StatelessWidget {
+  final TestReport report;
+  const _TestReportCard({required this.report});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final ok = report.ok;
+    final color = ok ? Colors.green : theme.colorScheme.error;
+
+    Widget row(String label, String value) => Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Text.rich(
+            TextSpan(children: [
+              TextSpan(
+                text: '$label: ',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              TextSpan(
+                text: value,
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(fontFamily: 'monospace'),
+              ),
+            ]),
+          ),
+        );
+
+    return Card(
+      margin: EdgeInsets.zero,
+      color: ok
+          ? Colors.green.withValues(alpha: 0.06)
+          : theme.colorScheme.errorContainer.withValues(alpha: 0.25),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 8, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(ok ? Icons.check_circle_outline : Icons.error_outline,
+                    size: 16, color: color),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${report.kind == 'model' ? 'Model' : 'Provider'} test '
+                    '${ok ? 'passed' : 'failed'} · ${report.providerName}',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: color,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Copy full test result',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.copy_all_outlined, size: 16),
+                  onPressed: () =>
+                      copyToClipboard(context, report.asText, 'Test result'),
+                ),
+                IconButton(
+                  tooltip: 'Copy just the error',
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.content_copy_outlined, size: 16),
+                  onPressed: report.detail == null
+                      ? null
+                      : () => copyToClipboard(
+                          context, report.detail!, 'Error detail'),
+                ),
+              ],
+            ),
+            if (report.modelId != null) row('model', report.modelId!),
+            if (report.endpoint != null) row('endpoint', report.endpoint!),
+            if (report.statusCode != null)
+              row('http', '${report.statusCode}'),
+            row('latency', '${report.latencyMs}ms'),
+            if (report.detail != null && report.detail!.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: SelectableText(
+                  report.detail!,
+                  style: theme.textTheme.bodySmall?.copyWith(color: color),
+                ),
+              ),
+            if (report.response != null && report.response!.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: SelectableText(
+                  report.response!,
+                  maxLines: 6,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontFamily: 'monospace',
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

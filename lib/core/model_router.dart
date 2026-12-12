@@ -346,6 +346,140 @@ class AutoModel {
   }
 }
 
+/// ── Claude model management ─────────────────────────────────────────────────
+///
+/// Every provider that serves Claude-named models is collected under **one
+/// row per Claude model** (see [groupKey]), so `claude-opus-5.5` from four
+/// gateways is a single entry in the Claude tab instead of four duplicates.
+///
+/// For each row the user controls:
+///   * **approval** — unset means approved (default yes);
+///   * **what actually answers** ([ClaudeChain]) — by default the provider's
+///     own Claude copies, or any ordered list of pool models the user mapped
+///     behind the name. Several models behind one name form a failover chain,
+///     so a quota / 429 on the first switches to the next instead of failing.
+class ClaudeModels {
+  const ClaudeModels._();
+
+  static const String provider = 'anthropic';
+
+  /// Anything carrying a Claude family name in its id, display name or owner:
+  /// `claude-opus-5.5`, `free/claude-sonnet-4.6`, `anthropic/claude-haiku-…`.
+  static final RegExp _name = RegExp(r'claude|opus|sonnet|haiku',
+      caseSensitive: false);
+  static final RegExp _claudeWord = RegExp(r'claude', caseSensitive: false);
+
+  static bool isClaude(ModelInfo m) =>
+      _name.hasMatch(m.id) ||
+      _name.hasMatch(m.displayName ?? '') ||
+      _name.hasMatch(m.ownedBy ?? '');
+
+  /// Canonical row name: the Claude model name with `-`/`_`/`.` unified to
+  /// `.`, any vendor (`anthropic/`, `free/`, `us.`) or `models/` prefix and a
+  /// `:free`-style suffix dropped. `free/claude-opus-5-5` →
+  /// `claude-opus-5.5`.
+  static String? groupKey(ModelInfo m) =>
+      keyOf(m.id, displayName: m.displayName);
+
+  /// Same normalisation for a bare model id (used by the Chat tab, which
+  /// only knows the selected id).
+  static String? keyOf(String id, {String? displayName}) {
+    var candidates = <String>[id, ?displayName];
+    for (final raw in candidates) {
+      var x = raw.trim().toLowerCase();
+      if (x.isEmpty) continue;
+      final slash = x.lastIndexOf('/');
+      if (slash >= 0) x = x.substring(slash + 1);
+      x = x.replaceFirst(RegExp(r'^models[.:]'), '');
+      final colon = x.indexOf(':');
+      if (colon > 0) x = x.substring(0, colon);
+      final match = _claudeWord.firstMatch(x);
+      if (match == null) continue;
+      x = x
+          .substring(match.start)
+          .replaceAll(RegExp(r'[-_@]'), '.')
+          .replaceAll(RegExp(r'\.+'), '.');
+      x = x.replaceFirst(RegExp(r'\.+$'), '');
+      final dateSuffix = RegExp(r'\.(\d{8}|\d{6})$').firstMatch(x);
+      if (dateSuffix != null) {
+        final d = dateSuffix.group(1)!;
+        final iso = d.length == 8
+            ? '${d.substring(0, 4)}-${d.substring(4, 6)}-${d.substring(6)}'
+            : '20${d.substring(0, 2)}-${d.substring(2, 4)}-${d.substring(4)}';
+        x = '${x.substring(0, dateSuffix.start)} ($iso)';
+      }
+      return x;
+    }
+    return null;
+  }
+
+  /// Human name for a row: `claude.opus.5.5` → `Claude Opus 5.5`.
+  static String displayName(String key) {
+    final words = key.split(' ');
+    final main = words.first;
+    final date = words.length > 1 ? words.sublist(1).join(' ') : null;
+    final parts = main.split('.')..removeWhere((p) => p.isEmpty);
+    final out = <String>[];
+    for (final p in parts) {
+      final numeric = RegExp(r'^\d').hasMatch(p);
+      // Numeric parts glue back together: "5" + ".5" → "5.5".
+      if (numeric && out.isNotEmpty && RegExp(r'\d$').hasMatch(out.last)) {
+        out[out.length - 1] = '${out.last}.$p';
+      } else if (numeric && out.isNotEmpty) {
+        out[out.length - 1] = '${out.last} $p';
+      } else {
+        out.add(p[0].toUpperCase() + p.substring(1));
+      }
+    }
+    return '${out.join(' ')}${date == null ? '' : ' $date'}';
+  }
+
+  /// Groups every Claude-named model by [groupKey]; rows sorted by name.
+  static Map<String, List<ModelInfo>> group(List<ModelInfo> models) {
+    final grouped = <String, List<ModelInfo>>{};
+    for (final m in models) {
+      if (!isClaude(m)) continue;
+      final key = groupKey(m);
+      if (key == null) continue;
+      grouped.putIfAbsent(key, () => []).add(m);
+    }
+    for (final list in grouped.values) {
+      list.sort((a, b) {
+        final t = ModelCapability.tier(b).rank
+            .compareTo(ModelCapability.tier(a).rank);
+        if (t != 0) return t;
+        final p = a.providerId.compareTo(b.providerId);
+        return p != 0 ? p : a.id.compareTo(b.id);
+      });
+    }
+    return Map.fromEntries(
+        grouped.entries.toList()..sort((a, b) => a.key.compareTo(b.key)));
+  }
+
+  /// Ordered `providerId|modelId` keys that answer for [target]:
+  /// the user's mapping when one exists, else the provider's own Claude
+  /// copies (only when [approved]).
+  static List<String> chainKeys({
+    required String target,
+    required List<ModelInfo> claudeCopies,
+    required List<String> mapped,
+    required bool approved,
+  }) {
+    if (mapped.isNotEmpty) return mapped;
+    if (!approved) return const [];
+    return [for (final m in claudeCopies) m.key];
+  }
+}
+
+/// A resolved Claude row → the actual models that answer, in order.
+class ClaudeChain {
+  final String target;
+  final List<ModelInfo> models;
+  const ClaudeChain({required this.target, required this.models});
+
+  bool get isEmpty => models.isEmpty;
+}
+
 /// Smart-routing decisions for incoming requests.
 class TaskRouter {
   const TaskRouter._();

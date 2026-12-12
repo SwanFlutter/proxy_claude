@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import '../core/failure_classifier.dart';
 import '../core/model_router.dart';
 import '../core/utils.dart';
+import '../models/claude_prefs.dart';
 import '../models/log_entry.dart';
 import '../models/model_info.dart';
 import '../models/provider_config.dart';
@@ -197,6 +198,36 @@ ModelLookup lookupModel({
       requested: name, alias: name, provider: null, matches: const []);
 }
 
+/// Claude tab state for one request: maps a Claude model name to the pool
+/// models that actually answer it.
+///
+/// * no mapping and approval on → null (default routing stays untouched);
+/// * mapping → the ordered `providerId|modelId` chain (failover between them);
+/// * approval off without a mapping → empty (the name answers nothing).
+class ClaudeTargetResolver {
+  final ClaudeModelSettings settings;
+  const ClaudeTargetResolver(this.settings);
+
+  List<ModelInfo>? resolve(
+    String target, {
+    required List<ModelInfo> claudeCopies,
+    required List<ModelInfo> pool,
+  }) {
+    final mapped = settings.behindOf(target);
+    final approved = settings.isApproved(target);
+    if (mapped.isEmpty && approved) return null;
+    if (mapped.isEmpty) return const [];
+    final byKey = {for (final m in pool) m.key: m};
+    final resolved = <ModelInfo>[
+      // A mapped model that left the pool (provider removed, retired…) is
+      // skipped instead of failing the whole request.
+      for (final k in mapped) ?byKey[k],
+    ];
+    // Everything mapped away: fall back to the real copies rather than 404.
+    return resolved.isEmpty ? claudeCopies : resolved;
+  }
+}
+
 /// Resolves [requestedModel] into an ordered candidate chain.
 ///
 /// **Explicit model** (`gpt-4o`, or `p2/gpt-4o` to pin one provider): the
@@ -226,6 +257,10 @@ ChainResult buildChain({
   /// are skipped for *auto* routing; an explicitly requested model is still
   /// honoured (only sorted behind its healthy copies).
   Set<String>? skipKeys,
+
+  /// Claude tab state per target: approval + mapped `providerId|modelId`
+  /// chain. Only consulted when an explicit Claude model is requested.
+  ClaudeTargetResolver? claudeTargets,
 }) {
   final chain = <FailoverCandidate>[];
   final seen = <String>{};
@@ -265,6 +300,21 @@ ChainResult buildChain({
       return (order[a.providerId] ?? providers.length)
           .compareTo(order[b.providerId] ?? providers.length);
     });
+    // Claude tab mapping: the name may be answered by other pool models
+    // (an ordered failover chain) instead of the provider's own copies.
+    final target = ClaudeModels.groupKey(candidates.first);
+    final claude = target == null
+        ? null
+        : claudeTargets?.resolve(target, claudeCopies: candidates, pool: models);
+    if (claude != null) {
+      if (claude.isEmpty) return ChainResult(chain: chain);
+      final mapped = claude.where((m) => !skipped(m)).toList();
+      for (final m in mapped.isEmpty ? claude : mapped) {
+        final p = providerById(m.providerId);
+        if (p != null) chain.add(FailoverCandidate(p, m));
+      }
+      return ChainResult(chain: chain);
+    }
     for (final m in candidates) {
       final p = providerById(m.providerId);
       if (p != null) chain.add(FailoverCandidate(p, m));
@@ -448,9 +498,11 @@ class ChatProxyCore {
     bool Function()? smartTaskRouting,
     int Function()? autoMaxCandidates,
     bool Function()? autoRetire,
+    ClaudeModelSettings Function()? claudeModels,
   })  : smartTaskRouting = smartTaskRouting ?? (() => true),
         autoMaxCandidates = autoMaxCandidates ?? (() => 10),
-        autoRetire = autoRetire ?? (() => true);
+        autoRetire = autoRetire ?? (() => true),
+        claudeModels = claudeModels ?? (() => const ClaudeModelSettings());
 
   final ModelRegistry registry;
   final List<ProviderConfig> Function() enabledProviders;
@@ -466,6 +518,9 @@ class ChatProxyCore {
 
   /// Retire models that answer "payment required / no longer free / gone".
   final bool Function() autoRetire;
+
+  /// Claude tab approval + mapping (what answers behind each Claude name).
+  final ClaudeModelSettings Function() claudeModels;
 
   /// Provider-level warnings (account limit / bad key) are logged once per
   /// provider per 10 minutes instead of once per attempt.
@@ -498,6 +553,7 @@ class ChatProxyCore {
       smartTaskRouting: smartTaskRouting(),
       requestBody: body,
       skipKeys: registry.coolingDownKeys,
+      claudeTargets: ClaudeTargetResolver(claudeModels()),
     );
     final chain = result.chain;
     final auto = result.auto;

@@ -67,6 +67,7 @@ final chatCoreProvider = Provider<ChatProxyCore>((ref) {
     defaultModel: () => svc.appSettings.defaultModel,
     smartTaskRouting: () => svc.appSettings.smartTaskRouting,
     autoRetire: () => svc.appSettings.autoRetireBroken,
+    claudeModels: () => svc.appSettings.claudeModels,
   );
 });
 
