@@ -273,17 +273,26 @@ class ProxyServer {
   /// The id is the upstream id of the first live copy (the strongest / first
   /// enabled provider's), so picking it routes exactly like the tab defines:
   /// `claudeModels.behind` when mapped, else every copy of that row as a
-  /// failover chain. A row whose provider is disabled still routes nowhere and
-  /// would only error in the picker, so it is not advertised.
+  /// failover chain. A row is only hidden when neither its copies nor its
+  /// mapped chain reaches an enabled provider — it would route nowhere and
+  /// only error in the picker.
   List<Map<String, dynamic>> _claudeDiscoveryEntries(int nowSec) {
     final s = settings.appSettings;
     final prefs = s.claudeModels;
     final enabledIds = {for (final p in settings.enabledProviders) p.id};
+    final byKey = {for (final m in registry.snapshot) m.key: m};
     final grouped = ClaudeModels.group(registry.snapshot);
     return [
       for (final entry in grouped.entries)
         if (prefs.isApproved(entry.key) &&
-            entry.value.any((m) => enabledIds.contains(m.providerId)))
+            (entry.value.any((m) => enabledIds.contains(m.providerId)) ||
+                // The copies may all sit on a disabled provider while the
+                // row's mapped chain reaches an enabled one — the name still
+                // answers, so it belongs in the picker.
+                prefs.behindOf(entry.key).any((k) {
+                  final m = byKey[k];
+                  return m != null && enabledIds.contains(m.providerId);
+                })))
           () {
             final copies = entry.value;
             final live = copies

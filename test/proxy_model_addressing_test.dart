@@ -210,6 +210,62 @@ void main() {
     expect(openAiIds, contains('gpt-5.5'));
   });
 
+  test('a mapped row is advertised even when all its copies are disabled',
+      () async {
+    // Sonnet's only copy sits on a DISABLED provider, but the user mapped a
+    // live p1 model behind the name. The row answers, so Claude Code must
+    // still list it — the switch being on in the Claude tab is what counts.
+    registry.replaceProviderModels('p3', [_m('claude-sonnet-4.6', 'p3', 'Gateway Three')]);
+    settings.providers = [
+      ...settings.providers,
+      ProviderConfig(
+        id: 'p3',
+        name: 'Gateway Three',
+        preset: ProviderPreset.custom,
+        baseUrl: 'http://p3/v1',
+        modelsPath: '/models',
+        chatPath: '/chat/completions',
+        enabled: false,
+        assumeAllFree: true,
+        apiKey: 'key-p3',
+      ),
+    ];
+    settings.appSettings = AppSettings(
+      requireAuth: false,
+      showFreeOnly: false,
+      claudeModels: const ClaudeModelSettings()
+          .withBehind('claude.sonnet.4.6', ['p1|solo']),
+    );
+
+    final res = await http.get(url('/v1/models'), headers: {
+      'anthropic-version': '2023-06-01',
+    });
+    expect(res.statusCode, 200);
+    final data = ((jsonDecode(res.body) as Map)['data'] as List)
+        .cast<Map<String, dynamic>>();
+    final ids = data.map((e) => e['id'] as String).toList();
+    expect(ids, contains('claude-sonnet-4.6'),
+        reason: 'a switch that is ON must show up in the picker: $ids');
+
+    // And picking it answers through the mapped chain, on p1.
+    sent.clear();
+    final chat = await http.post(
+      url('/v1/chat/completions'),
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({
+        'model': 'claude-sonnet-4.6',
+        'stream': false,
+        'messages': [
+          {'role': 'user', 'content': 'hi'}
+        ],
+      }),
+    );
+    expect(chat.statusCode, 200);
+    expect(sent.single['model'], 'solo',
+        reason: 'the request must be answered by the model mapped behind it');
+    expect(chat.headers['x-proxy-provider'], 'p1');
+  });
+
   test('selecting an advertised Claude id fails over across its row copies',
       () async {
     registry.replaceProviderModels('p1', [_m('claude-opus-5-5', 'p1', 'Gateway One')]);
