@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
+import 'package:proxy_claude/models/claude_prefs.dart';
 import 'package:proxy_claude/models/model_info.dart';
 import 'package:proxy_claude/models/provider_config.dart';
 import 'package:proxy_claude/models/settings.dart';
@@ -154,6 +155,85 @@ void main() {
     expect(sent.single['auth'], 'Bearer key-p2');
     expect(sent.single['model'], 'gpt-4o');
     expect((jsonDecode(res.body) as Map)['model'], 'p2/gpt-4o');
+  });
+
+  test('Claude discovery advertises one entry per approved Claude row only',
+      () async {
+    registry.replaceProviderModels('p1', [
+      _m('claude-opus-5-5', 'p1', 'Gateway One'),
+      _m('claude-sonnet-4.6', 'p1', 'Gateway One'),
+    ]);
+    registry.replaceProviderModels('p2', [
+      _m('claude.opus.5.5', 'p2', 'Gateway Two'),
+      _m('gpt-5.5', 'p2', 'Gateway Two'),
+    ]);
+
+    // The Claude tab switches Sonnet off; the raw pool keeps everything.
+    settings.appSettings = AppSettings(
+      requireAuth: false,
+      showFreeOnly: false,
+      claudeModels: const ClaudeModelSettings()
+          .withApproval('claude.sonnet.4.6', false),
+    );
+
+    final res = await http.get(url('/v1/models'), headers: {
+      'anthropic-version': '2023-06-01',
+      'user-agent': 'claude-code/2.0',
+    });
+    expect(res.statusCode, 200);
+
+    final data = ((jsonDecode(res.body) as Map)['data'] as List)
+        .cast<Map<String, dynamic>>();
+    final ids = data.map((e) => e['id'] as String).toList();
+    // One entry for the Opus row (not one per provider copy, and no gpt-5.5,
+    // no non-approved Sonnet) — the virtual auto models stay.
+    expect(ids, containsAll(['auto', 'auto:strong', 'auto:fast']));
+    expect(
+      ids.where((id) => id.toLowerCase().contains('opus')).length,
+      1,
+      reason: 'the Claude picker must show one row per Claude model: $ids',
+    );
+    expect(ids.join(' '), isNot(contains('gpt-5.5')));
+    expect(ids.join(' ').toLowerCase(), isNot(contains('sonnet')));
+
+    final opus = data.firstWhere(
+        (e) => (e['id'] as String).toLowerCase().contains('opus'));
+    expect(opus['anthropic_family_tier'], 'opus');
+    expect(opus['display_name'], 'Claude Opus 5.5');
+    expect((opus['llm_proxy'] as Map)['claude_target'], 'claude.opus.5.5');
+
+    // A plain OpenAI client still gets the full catalogue.
+    final openAi = await http.get(url('/v1/models'));
+    final openAiIds = ((jsonDecode(openAi.body) as Map)['data'] as List)
+        .map((e) => (e as Map)['id'] as String)
+        .toList();
+    expect(openAiIds, contains('gpt-5.5'));
+  });
+
+  test('selecting an advertised Claude id fails over across its row copies',
+      () async {
+    registry.replaceProviderModels('p1', [_m('claude-opus-5-5', 'p1', 'Gateway One')]);
+    registry.replaceProviderModels('p2', [_m('claude.opus.5.5', 'p2', 'Gateway Two')]);
+
+    // `claude-opus-5-5` is only p1's spelling; the row also has p2's copy, so
+    // the advertised id must reach both providers (p1 first by provider order).
+    sent.clear();
+    final res = await http.post(
+      url('/v1/chat/completions'),
+      headers: {'content-type': 'application/json'},
+      body: jsonEncode({
+        'model': 'claude-opus-5-5',
+        'stream': false,
+        'messages': [
+          {'role': 'user', 'content': 'hi'}
+        ],
+      }),
+    );
+
+    expect(res.statusCode, 200);
+    expect(sent.single['host'], 'p1');
+    expect(sent.single['auth'], 'Bearer key-p1');
+    expect(sent.single['model'], 'claude-opus-5-5');
   });
 
   test('a vendor-prefixed upstream id is not mistaken for a provider prefix',

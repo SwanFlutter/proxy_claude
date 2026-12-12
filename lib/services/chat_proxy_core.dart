@@ -315,6 +315,32 @@ ChainResult buildChain({
       }
       return ChainResult(chain: chain);
     }
+    // One advertised id stands for the whole Claude row: if the request names
+    // an approved Claude model (possibly only one provider's spelling of it,
+    // e.g. `claude-opus-5-5` while another provider exposes
+    // `claude.opus.5.5`), answer with that row's copies as a failover chain.
+    // A non-approved row, or a mapping, was handled above and is never widened.
+    if (ClaudeModels.isClaude(candidates.first) &&
+        target != null &&
+        (claudeTargets == null || claudeTargets.settings.isApproved(target))) {
+      final row = ClaudeModels.group(models)[target] ?? candidates;
+      final enabledIds = {for (final p in providers) p.id};
+      final rowCandidates = [
+        ...row.where((m) => enabledIds.contains(m.providerId)),
+      ]..sort((a, b) {
+        final cool = (skipped(a) ? 1 : 0).compareTo(skipped(b) ? 1 : 0);
+        if (cool != 0) return cool;
+        return (order[a.providerId] ?? providers.length)
+            .compareTo(order[b.providerId] ?? providers.length);
+      });
+      if (rowCandidates.isNotEmpty) {
+        for (final m in rowCandidates) {
+          final p = providerById(m.providerId);
+          if (p != null) chain.add(FailoverCandidate(p, m));
+        }
+        return ChainResult(chain: chain);
+      }
+    }
     for (final m in candidates) {
       final p = providerById(m.providerId);
       if (p != null) chain.add(FailoverCandidate(p, m));

@@ -182,6 +182,16 @@ class ProxyServer {
       return _jsonResponse(200, {'object': 'list', 'data': virtual});
     }
 
+    // Claude Code's model discovery (the `/model` picker) mirrors the Claude
+    // tab: one entry per approved Claude row, not every provider's raw
+    // catalogue with its duplicates. OpenAI clients keep the full list below.
+    if (_isClaudeDiscovery(req)) {
+      return _jsonResponse(200, {
+        'object': 'list',
+        'data': [...virtual, ..._claudeDiscoveryEntries(nowSec)],
+      });
+    }
+
     var models = registry.snapshot;
     // Show only free models by default when the user enabled "free only", so
     // Claude Code's model discovery surfaces the usable catalog instead of
@@ -247,6 +257,68 @@ class ProxyServer {
           }(),
       ],
     });
+  }
+
+  /// True for Claude Code's own model-discovery requests. Claude Code (like
+  /// the Anthropic SDKs) sends an `anthropic-version` header, and its
+  /// user-agent names the client; plain OpenAI clients send neither.
+  bool _isClaudeDiscovery(Request req) {
+    if (req.headers.containsKey('anthropic-version')) return true;
+    final ua = (req.headers['user-agent'] ?? '').toLowerCase();
+    return ua.contains('claude-code') || ua.contains('@anthropic-ai');
+  }
+
+  /// One advertised entry per approved row of the Claude tab.
+  ///
+  /// The id is the upstream id of the first live copy (the strongest / first
+  /// enabled provider's), so picking it routes exactly like the tab defines:
+  /// `claudeModels.behind` when mapped, else every copy of that row as a
+  /// failover chain. A row whose provider is disabled still routes nowhere and
+  /// would only error in the picker, so it is not advertised.
+  List<Map<String, dynamic>> _claudeDiscoveryEntries(int nowSec) {
+    final s = settings.appSettings;
+    final prefs = s.claudeModels;
+    final enabledIds = {for (final p in settings.enabledProviders) p.id};
+    final grouped = ClaudeModels.group(registry.snapshot);
+    return [
+      for (final entry in grouped.entries)
+        if (prefs.isApproved(entry.key) &&
+            entry.value.any((m) => enabledIds.contains(m.providerId)))
+          () {
+            final copies = entry.value;
+            final live = copies
+                .where((m) => enabledIds.contains(m.providerId))
+                .toList();
+            final representative = live.isNotEmpty ? live.first : copies.first;
+            return {
+              'id': representative.id,
+              'object': 'model',
+              'created': nowSec,
+              'owned_by': representative.providerName,
+              'anthropic_family_tier': _claudeTier(entry.key),
+              'display_name': ClaudeModels.displayName(entry.key),
+              if (representative.contextLength != null)
+                'max_input_tokens': representative.contextLength,
+              'llm_proxy': {
+                'provider_id': representative.providerId,
+                'model_id': representative.id,
+                'qualified': false,
+                'free': representative.isFree,
+                'context_length': representative.contextLength,
+                'claude_target': entry.key,
+                'claude_copies': copies.map((m) => m.key).toList(),
+              },
+            };
+          }(),
+    ];
+  }
+
+  /// Anthropic family tier of a canonical Claude row key
+  /// (`claude.opus.5.5` → `opus`, `claude.sonnet.4.6` → `sonnet`, …).
+  String _claudeTier(String target) {
+    if (target.contains('opus')) return 'opus';
+    if (target.contains('haiku')) return 'haiku';
+    return 'sonnet';
   }
 
   /// Maps an arbitrary upstream model id to an Anthropic family tier so Claude
