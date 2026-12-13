@@ -541,7 +541,8 @@ void main() {
       expect(ModelCapability.tier(old), ModelTier.strong);
       expect(ModelCapability.tier(fresh), ModelTier.strong);
       expect(ModelCapability.recency(fresh, now: now), greaterThan(ModelCapability.recency(old, now: now)));
-      final ordered = AutoChain.order(models: [old, fresh], target: ModelTier.strong);
+      final ordered = AutoChain.order(
+          models: [old, fresh], target: ModelTier.strong, now: now);
       expect(ordered.first.providerId, 'new');
 
       // Strength still dominates: an older flagship beats a brand-new mid model.
@@ -557,7 +558,8 @@ void main() {
       final newcomer = _m('kimi-k3', 'new', ctx: 1000000, firstSeen: now.subtract(const Duration(days: 1)));
       expect(ModelCapability.recency(veteran, now: now), 0);
       expect(ModelCapability.recency(newcomer, now: now), 2);
-      final ordered = AutoChain.order(models: [veteran, newcomer], target: ModelTier.strong);
+      final ordered = AutoChain.order(
+          models: [veteran, newcomer], target: ModelTier.strong, now: now);
       expect(ordered.first.providerId, 'new');
     });
 

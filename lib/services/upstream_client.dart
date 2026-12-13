@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:http/http.dart' as http;
 import '../core/free_model_filter.dart';
 import '../core/utils.dart';
@@ -173,6 +174,27 @@ class UpstreamClient {
     return joinUrl(p.baseUrl, path);
   }
 
+  /// A gateway that drops an idle keep-alive socket just as we reuse it makes
+  /// Dart report "Connection closed before full header was received". The
+  /// request never reached the gateway, so retrying it on a fresh socket is
+  /// safe and invisible to the client — unlike failing over to another model.
+  static const int staleConnectionRetries = 2;
+
+  /// A dead keep-alive socket fails the moment it is reused. A gateway that
+  /// answers slowly and *then* drops the connection is busy, not stale —
+  /// retrying it two more times only burns the client's timeout, so fail over
+  /// straight away instead.
+  static const int staleRetryMaxLatencyMs = 3000;
+
+  static bool isStaleConnection(Object e) {
+    if (e is! http.ClientException && e is! SocketException) return false;
+    final text = e.toString().toLowerCase();
+    return text.contains('connection closed before full header') ||
+        text.contains('connection closed while') ||
+        text.contains('connection terminated while') ||
+        text.contains('connection closed before sending');
+  }
+
   /// Sends an OpenAI-compatible chat completion. Returns the raw streamed
   /// response so callers can pipe SSE straight through or buffer JSON.
   /// The `model` field of [body] is overwritten with [model].
@@ -183,58 +205,81 @@ class UpstreamClient {
     http.Client? client,
     Duration timeout = const Duration(seconds: 90),
   }) async {
-    final url = chatUrl(p);
-    final requestHeaders = _headers(p, json: true);
-    if (body['stream'] == true) {
-      requestHeaders.removeWhere((name, _) => name.toLowerCase() == 'accept');
-      requestHeaders['accept'] = 'text/event-stream';
-    }
-    final req = http.Request('POST', Uri.parse(url))
-      ..headers.addAll(requestHeaders)
-      ..body = jsonEncode(encodeUpstreamRequest(p.apiType, model, body));
-    final resp = await (client ?? _client).send(req).timeout(
-          timeout,
-          onTimeout: () => throw TimeoutException(
-              'Upstream did not respond within ${timeout.inSeconds}s'),
-        );
-    final ok = resp.statusCode >= 200 && resp.statusCode < 300;
-    if (!ok) return resp;
+    final uri = Uri.parse(chatUrl(p));
+    final encoded = jsonEncode(encodeUpstreamRequest(p.apiType, model, body));
+    final streaming = body['stream'] == true;
+    final active = client ?? _client;
 
-    final isEventStream =
-        (resp.headers['content-type'] ?? '').toLowerCase().contains('event-stream');
+    http.StreamedResponse? resp;
+    for (var attempt = 0; ; attempt++) {
+      final sw = Stopwatch()..start();
+      final requestHeaders = _headers(p, json: true);
+      if (streaming) {
+        requestHeaders.removeWhere((name, _) => name.toLowerCase() == 'accept');
+        requestHeaders['accept'] = 'text/event-stream';
+      }
+      final req = http.Request('POST', uri)
+        ..headers.addAll(requestHeaders)
+        ..body = encoded;
+      // A retry must never land on the socket that just died under us.
+      if (attempt > 0) req.persistentConnection = false;
+      try {
+        resp = await active.send(req).timeout(
+              timeout,
+              onTimeout: () => throw TimeoutException(
+                  'Upstream did not respond within ${timeout.inSeconds}s'),
+            );
+        break;
+      } catch (e) {
+        if (!isStaleConnection(e) ||
+            attempt >= staleConnectionRetries ||
+            sw.elapsedMilliseconds > staleRetryMaxLatencyMs) {
+          rethrow;
+        }
+        await Future<void>.delayed(Duration(milliseconds: 100 + attempt * 200));
+      }
+    }
+
+    final response = resp;
+    final ok = response.statusCode >= 200 && response.statusCode < 300;
+    if (!ok) return response;
+
+    final isEventStream = (response.headers['content-type'] ?? '')
+        .toLowerCase()
+        .contains('event-stream');
 
     // An upstream that ignores `stream: true` answers 200 with plain JSON.
     // Re-frame it as SSE so neither the client nor the stream guard sees a
     // "stream" without a single event (which used to look like a broken one).
     if (body['stream'] == true && !isEventStream) {
-      final raw = await resp.stream.bytesToString().timeout(timeout);
+      final raw = await response.stream.bytesToString().timeout(timeout);
       return http.StreamedResponse(
         jsonBodyToSse(p.apiType, model, raw),
-        resp.statusCode,
-        request: resp.request,
-        headers: _sseHeaders(resp.headers),
-        isRedirect: resp.isRedirect,
-        persistentConnection: resp.persistentConnection,
-        reasonPhrase: resp.reasonPhrase,
+        response.statusCode,
+        request: response.request,
+        headers: _sseHeaders(response.headers),
+        isRedirect: response.isRedirect,
+        persistentConnection: response.persistentConnection,
+        reasonPhrase: response.reasonPhrase,
       );
     }
 
     if (p.apiType == ProviderApi.openAiCompatible) {
-      return resp;
+      return response;
     }
     if (body['stream'] == true) {
       return http.StreamedResponse(
-        adaptUpstreamStream(p.apiType, model, resp.stream),
-        resp.statusCode,
-        request: resp.request,
-        headers: _sseHeaders(resp.headers),
-        isRedirect: resp.isRedirect,
-        persistentConnection: resp.persistentConnection,
-        reasonPhrase: resp.reasonPhrase,
+        adaptUpstreamStream(p.apiType, model, response.stream),
+        response.statusCode,
+        request: response.request,
+        headers: _sseHeaders(response.headers),
+        isRedirect: response.isRedirect,
+        persistentConnection: response.persistentConnection,
+        reasonPhrase: response.reasonPhrase,
       );
     }
 
-    final raw = await resp.stream.bytesToString().timeout(timeout);
+    final raw = await response.stream.bytesToString().timeout(timeout);
     final decoded = jsonDecode(raw);
     if (decoded is! Map<String, dynamic>) {
       throw const FormatException('Unexpected upstream response payload');
@@ -244,29 +289,29 @@ class UpstreamClient {
     if (isErrorObject(decoded)) {
       return http.StreamedResponse(
         Stream.value(utf8.encode(raw)),
-        resp.statusCode,
-        request: resp.request,
-        headers: Map<String, String>.from(resp.headers)
+        response.statusCode,
+        request: response.request,
+        headers: Map<String, String>.from(response.headers)
           ..remove('content-length')
           ..remove('content-encoding'),
-        isRedirect: resp.isRedirect,
-        persistentConnection: resp.persistentConnection,
-        reasonPhrase: resp.reasonPhrase,
+        isRedirect: response.isRedirect,
+        persistentConnection: response.persistentConnection,
+        reasonPhrase: response.reasonPhrase,
       );
     }
     final converted = decodeUpstreamResponse(p.apiType, model, decoded);
-    final headers = Map<String, String>.from(resp.headers)
+    final headers = Map<String, String>.from(response.headers)
       ..remove('content-length')
       ..remove('content-encoding')
       ..['content-type'] = 'application/json; charset=utf-8';
     return http.StreamedResponse(
       Stream.value(utf8.encode(jsonEncode(converted))),
-      resp.statusCode,
-      request: resp.request,
+      response.statusCode,
+      request: response.request,
       headers: headers,
-      isRedirect: resp.isRedirect,
-      persistentConnection: resp.persistentConnection,
-      reasonPhrase: resp.reasonPhrase,
+      isRedirect: response.isRedirect,
+      persistentConnection: response.persistentConnection,
+      reasonPhrase: response.reasonPhrase,
     );
   }
 

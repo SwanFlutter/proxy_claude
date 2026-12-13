@@ -647,6 +647,7 @@ class AutoChain {
     int maxPaid = maxPaidCandidates,
     Set<String>? consented,
     bool diversify = false,
+    DateTime? now,
   }) {
     final usable = <ModelInfo>[];
     final paid = <ModelInfo>[];
@@ -664,7 +665,7 @@ class AutoChain {
         ModelCost.unknown => 3.0,
         ModelCost.paid => (consented?.contains(m.key) ?? false) ? 3.0 : 0.0,
       };
-      return ModelCapability.score(m) + boost;
+      return ModelCapability.score(m, now: now) + boost;
     }
 
     int byLadder(ModelInfo a, ModelInfo b) {
