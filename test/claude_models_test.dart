@@ -136,8 +136,14 @@ void main() {
       final prefs = const ClaudeModelSettings()
           .withBehind('claude.opus.5.5', ['p3|some-strong-model', 'p1|another-model']);
       final chain = chainWith(prefs);
-      expect(chain.map((c) => '${c.provider.id}|${c.model.id}'),
+      // The mapped models answer first, in order...
+      expect(chain.map((c) => '${c.provider.id}|${c.model.id}').take(2),
           ['p3|some-strong-model', 'p1|another-model']);
+      // ...and the row's own copies stay behind them as a safety net, so a
+      // transient outage on every mapped model can never leave the client
+      // with "all attempts failed" while the real model would have answered.
+      expect(chain.skip(2).map((c) => '${c.provider.id}|${c.model.id}'),
+          ['p1|claude.opus.5.5', 'p2|claude.opus.5.5']);
     });
 
     test('mapping to a model that left the pool falls back to real copies', () {
@@ -154,12 +160,35 @@ void main() {
       expect(chainWith(prefs), isEmpty);
     });
 
+    test('a mapping whose model left the pool still answers via real copies',
+        () async {
+      // The mapped provider/model id no longer exists in the pool (renamed
+      // upstream, provider disabled…). The name must still be answered by the
+      // row's own copies instead of 404-ing in the client.
+      final prefs = const ClaudeModelSettings()
+          .withBehind('claude.opus.5.5', ['gone-provider|gone-model', 'p3|some-strong-model']);
+      final chain = chainWith(prefs);
+      expect(chain.map((c) => '${c.provider.id}|${c.model.id}'),
+          [
+            'p3|some-strong-model',
+            'p1|claude.opus.5.5',
+            'p2|claude.opus.5.5',
+          ]);
+    });
+
     test('not approved WITH a mapping still routes the mapped chain', () {
       final prefs = const ClaudeModelSettings()
           .withApproval('claude.opus.5.5', false)
           .withBehind('claude.opus.5.5', ['p3|some-strong-model']);
       final chain = chainWith(prefs);
-      expect(chain.single.model.id, 'some-strong-model');
+      // The mapping still answers first even though the row is switched off;
+      // the real copies trail behind it only as the outage safety net.
+      expect(chain.map((c) => '${c.provider.id}|${c.model.id}'),
+          [
+            'p3|some-strong-model',
+            'p1|claude.opus.5.5',
+            'p2|claude.opus.5.5',
+          ]);
     });
 
     test('non-Claude models are untouched by the Claude tab', () {

@@ -261,7 +261,9 @@ void main() {
       }),
     );
     expect(chat.statusCode, 200);
-    expect(sent.single['model'], 'solo',
+    // The mapped chain answers first; the row's own copies are only the
+    // safety net behind it (see ClaudeTargetResolver).
+    expect(sent.first['model'], 'solo',
         reason: 'the request must be answered by the model mapped behind it');
     expect(chat.headers['x-proxy-provider'], 'p1');
   });

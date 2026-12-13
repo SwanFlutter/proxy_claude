@@ -202,7 +202,8 @@ ModelLookup lookupModel({
 /// models that actually answer it.
 ///
 /// * no mapping and approval on → null (default routing stays untouched);
-/// * mapping → the ordered `providerId|modelId` chain (failover between them);
+/// * mapping → the ordered `providerId|modelId` chain (failover between them),
+///   with the row's own copies kept behind it as a safety net;
 /// * approval off without a mapping → empty (the name answers nothing).
 class ClaudeTargetResolver {
   final ClaudeModelSettings settings;
@@ -223,8 +224,16 @@ class ClaudeTargetResolver {
       // skipped instead of failing the whole request.
       for (final k in mapped) ?byKey[k],
     ];
-    // Everything mapped away: fall back to the real copies rather than 404.
-    return resolved.isEmpty ? claudeCopies : resolved;
+    // The user's chain answers first, but the row's own copies stay behind it:
+    // when every mapped model is transiently down (a busy gateway queue, a
+    // 503), the request must still be answered by the real model instead of
+    // failing outright with "all attempts failed".
+    final out = [...resolved];
+    final seen = {for (final m in resolved) m.key};
+    for (final m in claudeCopies) {
+      if (seen.add(m.key)) out.add(m);
+    }
+    return out.isEmpty ? claudeCopies : out;
   }
 }
 
@@ -301,7 +310,8 @@ ChainResult buildChain({
           .compareTo(order[b.providerId] ?? providers.length);
     });
     // Claude tab mapping: the name may be answered by other pool models
-    // (an ordered failover chain) instead of the provider's own copies.
+    // (an ordered failover chain) ahead of the provider's own copies, which
+    // stay behind the mapped chain as a safety net.
     final target = ClaudeModels.groupKey(candidates.first);
     final claude = target == null
         ? null
