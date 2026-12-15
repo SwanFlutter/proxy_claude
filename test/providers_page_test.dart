@@ -149,6 +149,21 @@ void main() {
     expect(find.text('ID'), findsOneWidget);
     expect(find.text('Name'), findsOneWidget);
     expect(find.text('Add model'), findsOneWidget);
+    expect(find.text('Stream-only upstream (force stream: true)'),
+        findsOneWidget);
+    final streamTile = tester.widget<SwitchListTile>(
+        find.byKey(const ValueKey('force-stream')));
+    expect(streamTile.value, isFalse);
+
+    await tester.ensureVisible(find.byKey(const ValueKey('force-stream')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('force-stream')));
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<SwitchListTile>(find.byKey(const ValueKey('force-stream')))
+            .value,
+        isTrue);
   });
 
   testWidgets('custom provider: the Free switch keeps only the free models',

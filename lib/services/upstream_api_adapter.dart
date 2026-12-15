@@ -77,6 +77,115 @@ Stream<List<int>> completionToSse(Map<String, dynamic> completion) {
   return Stream.fromIterable(frames.map(utf8.encode));
 }
 
+/// Aggregates a chat-completion SSE body (the chunks produced by
+/// [completionToSse] / [_responsesSseToChat] / [_anthropicSseToChat], or a raw
+/// upstream `chat.completion.chunk` stream) back into one non-streaming
+/// `chat.completion` object. Used for stream-only upstreams forced to
+/// `stream: true` on behalf of a non-streaming client. Pure.
+///
+/// An error chunk anywhere in the stream wins: the returned map is that
+/// error envelope, so the caller can pass it through for failover
+/// classification exactly like a non-streaming error body.
+Map<String, dynamic> aggregateChatSse(String sseText) {
+  var id = '';
+  var model = '';
+  var created = 0;
+  var finishReason = 'stop';
+  Map<String, dynamic>? usage;
+  final content = StringBuffer();
+  // Tool calls merged by their chunk index: id/type/name arrive once,
+  // argument fragments append.
+  final toolCalls = <int, Map<String, dynamic>>{};
+
+  for (final line in sseText.split('\n')) {
+    final trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) continue;
+    final data = trimmed.substring(5).trim();
+    if (data.isEmpty || data == '[DONE]') continue;
+    Object? decoded;
+    try {
+      decoded = jsonDecode(data);
+    } on FormatException {
+      continue;
+    }
+    if (decoded is! Map<String, dynamic>) continue;
+    if (isErrorObject(decoded)) return decoded;
+    if (decoded['id'] is String) id = decoded['id'] as String;
+    if (decoded['model'] is String) model = decoded['model'] as String;
+    if (decoded['created'] is num) {
+      created = (decoded['created'] as num).toInt();
+    }
+    if (decoded['usage'] is Map) {
+      usage = (decoded['usage'] as Map).cast<String, dynamic>();
+    }
+    final choices = decoded['choices'] as List?;
+    if (choices == null || choices.isEmpty || choices.first is! Map) continue;
+    final choice = (choices.first as Map).cast<String, dynamic>();
+    if (choice['finish_reason'] != null) {
+      finishReason = choice['finish_reason'].toString();
+    }
+    final delta = (choice['delta'] as Map?)?.cast<String, dynamic>() ??
+        const <String, dynamic>{};
+    final text = delta['content'];
+    if (text is String) content.write(text);
+    final calls = delta['tool_calls'] as List?;
+    if (calls != null) {
+      for (var i = 0; i < calls.length; i++) {
+        if (calls[i] is! Map) continue;
+        final call = (calls[i] as Map).cast<String, dynamic>();
+        final index = (call['index'] as num?)?.toInt() ?? i;
+        final merged = toolCalls.putIfAbsent(
+          index,
+          () => <String, dynamic>{
+            'id': '',
+            'type': 'function',
+            'function': <String, dynamic>{'name': '', 'arguments': ''},
+          },
+        );
+        if (call['id'] != null) merged['id'] = call['id'];
+        if (call['type'] != null) merged['type'] = call['type'];
+        final fn = (call['function'] as Map?)?.cast<String, dynamic>();
+        if (fn != null) {
+          final mergedFn = merged['function'] as Map<String, dynamic>;
+          if (fn['name'] != null) {
+            mergedFn['name'] = '${mergedFn['name'] ?? ''}${fn['name'] ?? ''}';
+          }
+          if (fn['arguments'] != null) {
+            mergedFn['arguments'] =
+                '${mergedFn['arguments'] ?? ''}${fn['arguments'] ?? ''}';
+          }
+        }
+      }
+    }
+  }
+
+  final sortedCalls = [
+    for (final index in toolCalls.keys.toList()..sort()) toolCalls[index],
+  ];
+  return {
+    'id': id.isEmpty
+        ? 'chatcmpl_${DateTime.now().microsecondsSinceEpoch}'
+        : id,
+    'object': 'chat.completion',
+    'created': created == 0
+        ? DateTime.now().millisecondsSinceEpoch ~/ 1000
+        : created,
+    'model': model,
+    'choices': [
+      {
+        'index': 0,
+        'message': {
+          'role': 'assistant',
+          'content': content.isEmpty ? null : content.toString(),
+          if (sortedCalls.isNotEmpty) 'tool_calls': sortedCalls,
+        },
+        'finish_reason': finishReason,
+      },
+    ],
+    'usage': ?usage,
+  };
+}
+
 /// True for the error envelopes gateways put inside an otherwise successful
 /// (HTTP 200) body or stream: OpenAI `{"error": …}`, Anthropic
 /// `{"type":"error", …}`, and the `{"code":"INVALID_API_KEY","message":"…"}`

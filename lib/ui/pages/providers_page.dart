@@ -1145,6 +1145,7 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
   bool _assumeFree = false;
   bool _manualOnly = false;
   bool _freeOnly = false;
+  bool _forceStream = false;
   final List<_ModelRowCtl> _rows = [];
 
   bool _fetching = false;
@@ -1179,6 +1180,7 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
     // A provider that already has a hand-written list stays curated.
     _manualOnly = e?.manualModelsOnly ?? (e?.manualModels.isNotEmpty ?? false);
     _freeOnly = e?.freeOnly ?? false;
+    _forceStream = e?.forceStream ?? false;
     for (final m in e?.manualModels ?? const <ManualModel>[]) {
       _rows.add(_ModelRowCtl(m.id, m.name));
     }
@@ -1217,6 +1219,7 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
       assumeAllFree: _assumeFree,
       manualModelsOnly: _manualOnly,
       freeOnly: _freeOnly,
+      forceStream: _forceStream,
       manualModels: _rows
           .map((r) =>
               ManualModel(id: r.id.text.trim(), name: r.name.text.trim()))
@@ -1565,6 +1568,21 @@ class _CustomProviderDialogState extends ConsumerState<_CustomProviderDialog> {
                 ),
                 value: _manualOnly,
                 onChanged: (v) => setState(() => _manualOnly = v),
+              ),
+              SwitchListTile(
+                key: const ValueKey('force-stream'),
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Stream-only upstream (force stream: true)'),
+                subtitle: Text(
+                  'For gateways that reject non-streaming requests (“set '
+                  'stream to true”) on Chat Completions and Responses. '
+                  'Requests are always sent streaming; replies are '
+                  'aggregated back for non-streaming clients.',
+                  style: theme.textTheme.bodySmall
+                      ?.copyWith(color: theme.colorScheme.outline),
+                ),
+                value: _forceStream,
+                onChanged: (v) => setState(() => _forceStream = v),
               ),
               Theme(
                 data: theme.copyWith(dividerColor: Colors.transparent),

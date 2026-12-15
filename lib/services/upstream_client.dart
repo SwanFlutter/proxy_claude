@@ -206,8 +206,18 @@ class UpstreamClient {
     Duration timeout = const Duration(seconds: 90),
   }) async {
     final uri = Uri.parse(chatUrl(p));
-    final encoded = jsonEncode(encodeUpstreamRequest(p.apiType, model, body));
-    final streaming = body['stream'] == true;
+    // A stream-only provider (Jarvis-style gateways: "set stream to true")
+    // gets `stream: true` on BOTH the completions and the responses payload
+    // even when the client asked for a buffered JSON reply — the SSE answer
+    // is aggregated back below, so the caller still sees plain JSON.
+    final clientStream = body['stream'] == true;
+    final upstreamStream = clientStream || p.forceStream;
+    final effectiveBody = upstreamStream && !clientStream
+        ? {...body, 'stream': true}
+        : body;
+    final encoded =
+        jsonEncode(encodeUpstreamRequest(p.apiType, model, effectiveBody));
+    final streaming = upstreamStream;
     final active = client ?? _client;
 
     http.StreamedResponse? resp;
@@ -251,8 +261,24 @@ class UpstreamClient {
     // An upstream that ignores `stream: true` answers 200 with plain JSON.
     // Re-frame it as SSE so neither the client nor the stream guard sees a
     // "stream" without a single event (which used to look like a broken one).
-    if (body['stream'] == true && !isEventStream) {
+    // When the stream was only *forced* for a non-streaming client, decode
+    // the JSON answer back to a completion instead of re-framing it.
+    if (upstreamStream && !isEventStream) {
       final raw = await response.stream.bytesToString().timeout(timeout);
+      if (!clientStream) {
+        Object? decoded;
+        try {
+          decoded = jsonDecode(raw);
+        } on FormatException {
+          return _rawJsonResponse(response, raw);
+        }
+        if (decoded is! Map<String, dynamic>) {
+          return _rawJsonResponse(response, raw);
+        }
+        if (isErrorObject(decoded)) return _rawJsonResponse(response, raw);
+        return _jsonResponse(
+            response, decodeUpstreamResponse(p.apiType, model, decoded));
+      }
       return http.StreamedResponse(
         jsonBodyToSse(p.apiType, model, raw),
         response.statusCode,
@@ -264,10 +290,28 @@ class UpstreamClient {
       );
     }
 
-    if (p.apiType == ProviderApi.openAiCompatible) {
-      return response;
-    }
-    if (body['stream'] == true) {
+    if (upstreamStream) {
+      if (!clientStream) {
+        // Forced stream for a buffered client: drain the SSE (adapted to
+        // chat chunks first, so Responses/Anthropic upstreams work too) and
+        // hand back one aggregated JSON completion.
+        final Map<String, dynamic> aggregated;
+        try {
+          final sse = await adaptUpstreamStream(p.apiType, model, response.stream)
+              .transform(utf8.decoder)
+              .join()
+              .timeout(timeout);
+          aggregated = aggregateChatSse(sse);
+        } on UpstreamSseException catch (e) {
+          return _jsonResponse(response, {
+            'error': {'message': e.message, 'type': e.type},
+          });
+        }
+        return _jsonResponse(response, aggregated);
+      }
+      if (p.apiType == ProviderApi.openAiCompatible) {
+        return response;
+      }
       return http.StreamedResponse(
         adaptUpstreamStream(p.apiType, model, response.stream),
         response.statusCode,
@@ -312,6 +356,29 @@ class UpstreamClient {
       isRedirect: response.isRedirect,
       persistentConnection: response.persistentConnection,
       reasonPhrase: response.reasonPhrase,
+    );
+  }
+
+  /// Wraps an already-decoded JSON payload as a buffered response (used
+  /// after aggregating a forced-stream SSE reply for a non-streaming client).
+  static http.StreamedResponse _jsonResponse(
+          http.StreamedResponse original, Map<String, dynamic> payload) =>
+      _rawJsonResponse(original, jsonEncode(payload));
+
+  static http.StreamedResponse _rawJsonResponse(
+      http.StreamedResponse original, String raw) {
+    final headers = Map<String, String>.from(original.headers)
+      ..remove('content-length')
+      ..remove('content-encoding')
+      ..['content-type'] = 'application/json; charset=utf-8';
+    return http.StreamedResponse(
+      Stream.value(utf8.encode(raw)),
+      original.statusCode,
+      request: original.request,
+      headers: headers,
+      isRedirect: original.isRedirect,
+      persistentConnection: original.persistentConnection,
+      reasonPhrase: original.reasonPhrase,
     );
   }
 

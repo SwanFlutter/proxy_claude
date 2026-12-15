@@ -15,6 +15,26 @@ void main() {
         ProviderConfig.fromJson(provider.toJson()).apiType,
         ProviderApi.anthropicMessages,
       );
+      // Stream-only flag survives persistence; legacy records default off.
+      final streamOnly = ProviderConfig.defaultFor(ProviderPreset.custom)
+          .copyWith(forceStream: true);
+      expect(
+        ProviderConfig.fromJson(streamOnly.toJson()).forceStream,
+        isTrue,
+      );
+      expect(
+        ProviderConfig.fromJson({
+          'id': 'legacy2',
+          'name': 'Legacy2',
+          'preset': ProviderPreset.custom.index,
+          'baseUrl': 'https://example.test/v1',
+          'modelsPath': '/models',
+          'chatPath': '/chat/completions',
+          'enabled': true,
+          'assumeAllFree': false,
+        }).forceStream,
+        isFalse,
+      );
       expect(
         ProviderConfig.fromJson({
           'id': 'legacy',
@@ -269,6 +289,173 @@ void main() {
           expect(output, endsWith('data: [DONE]\n\n'));
           client.close();
         }
+      },
+    );
+
+    test(
+      'stream-only provider forces stream:true on completions and '
+      'aggregates the SSE reply back to JSON',
+      () async {
+        late Map<String, dynamic> sentBody;
+        Map<String, dynamic> chunk(String content) => {
+              'id': 'chatcmpl_jarvis',
+              'object': 'chat.completion.chunk',
+              'created': 1,
+              'model': 'jarvis',
+              'choices': [
+                {
+                  'index': 0,
+                  'delta': {'content': content},
+                  'finish_reason': null,
+                },
+              ],
+            };
+        const done = 'data: [DONE]\n\n';
+        final payload = [
+              chunk('Hel'),
+              chunk('lo'),
+              {
+                'id': 'chatcmpl_jarvis',
+                'object': 'chat.completion.chunk',
+                'created': 1,
+                'model': 'jarvis',
+                'choices': [
+                  {'index': 0, 'delta': {}, 'finish_reason': 'stop'},
+                ],
+                'usage': {
+                  'prompt_tokens': 3,
+                  'completion_tokens': 1,
+                  'total_tokens': 4,
+                },
+              },
+            ].map((c) => 'data: ${jsonEncode(c)}\n\n').join() +
+            done;
+        final client = MockClient.streaming((request, body) async {
+          sentBody =
+              jsonDecode(await body.bytesToString()) as Map<String, dynamic>;
+          // Jarvis-style gateways reject stream:false outright.
+          if (sentBody['stream'] != true) {
+            return http.StreamedResponse(
+              Stream.value(utf8.encode(jsonEncode({
+                'error': {'message': 'set stream to true'},
+              }))),
+              400,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(payload)),
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        });
+        final provider = ProviderConfig(
+          id: 'jarvis',
+          name: 'Jarvis',
+          preset: ProviderPreset.custom,
+          baseUrl: 'https://example.test/v1',
+          modelsPath: '/models',
+          chatPath: '/chat/completions',
+          enabled: true,
+          assumeAllFree: false,
+          forceStream: true,
+          apiKey: 'secret',
+        );
+
+        // Client asked for a buffered (non-streaming) reply…
+        final response = await UpstreamClient(client)
+            .sendChat(provider, 'jarvis', {
+              'stream': false,
+              'messages': [
+                {'role': 'user', 'content': 'Hi'},
+              ],
+            });
+        final result = jsonDecode(
+          await response.stream.bytesToString(),
+        ) as Map<String, dynamic>;
+
+        expect(sentBody['stream'], isTrue, reason: 'upstream forced to stream');
+        expect(response.headers['content-type'],
+            startsWith('application/json'));
+        expect(result['object'], 'chat.completion');
+        expect(result['choices'][0]['message']['content'], 'Hello');
+        expect(result['choices'][0]['finish_reason'], 'stop');
+        expect(result['usage']['total_tokens'], 4);
+        client.close();
+      },
+    );
+
+    test(
+      'stream-only provider forces stream:true on responses and '
+      'aggregates the SSE reply back to JSON',
+      () async {
+        late Map<String, dynamic> sentBody;
+        final payload = [
+          {
+            'type': 'response.created',
+            'response': {'id': 'resp_jarvis'},
+          },
+          {'type': 'response.output_text.delta', 'delta': 'Hel'},
+          {'type': 'response.output_text.delta', 'delta': 'lo'},
+          {
+            'type': 'response.completed',
+            'response': {
+              'id': 'resp_jarvis',
+              'usage': {'input_tokens': 3, 'output_tokens': 1},
+            },
+          },
+        ].map((e) => 'data: ${jsonEncode(e)}\n\n').join();
+        final client = MockClient.streaming((request, body) async {
+          sentBody =
+              jsonDecode(await body.bytesToString()) as Map<String, dynamic>;
+          if (sentBody['stream'] != true) {
+            return http.StreamedResponse(
+              Stream.value(utf8.encode(jsonEncode({
+                'error': {'message': 'set stream to true'},
+              }))),
+              400,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(payload)),
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        });
+        final provider = ProviderConfig(
+          id: 'jarvis-responses',
+          name: 'Jarvis Responses',
+          preset: ProviderPreset.custom,
+          apiType: ProviderApi.openAiResponses,
+          baseUrl: 'https://example.test/v1',
+          modelsPath: '/models',
+          chatPath: '/responses',
+          enabled: true,
+          assumeAllFree: false,
+          forceStream: true,
+          apiKey: 'secret',
+        );
+
+        // No stream flag at all from the client…
+        final response = await UpstreamClient(client)
+            .sendChat(provider, 'jarvis', {
+              'messages': [
+                {'role': 'user', 'content': 'Hi'},
+              ],
+            });
+        final result = jsonDecode(
+          await response.stream.bytesToString(),
+        ) as Map<String, dynamic>;
+
+        expect(sentBody['stream'], isTrue,
+            reason: 'responses payload forced to stream');
+        expect(response.headers['content-type'],
+            startsWith('application/json'));
+        expect(result['object'], 'chat.completion');
+        expect(result['choices'][0]['message']['content'], 'Hello');
+        expect(result['usage']['total_tokens'], 4);
+        client.close();
       },
     );
 

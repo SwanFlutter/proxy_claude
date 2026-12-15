@@ -102,6 +102,14 @@ class ProviderConfig {
   /// provider currently prices at zero, exactly like the built-in presets do.
   /// New free models still arrive with every sync; paid ones are skipped.
   final bool freeOnly;
+
+  /// **Stream-only upstream**: this gateway rejects non-streaming requests
+  /// (e.g. Jarvis-style providers answering `"stream"` must be `true` on both
+  /// `/responses` and `/chat/completions`). When on, every upstream request
+  /// is sent with `stream: true` even if the client asked for a plain JSON
+  /// response; the SSE reply is aggregated back into a chat completion so
+  /// non-streaming clients never notice. Streaming clients are unaffected.
+  final bool forceStream;
   final String apiKey;
 
   const ProviderConfig({
@@ -118,6 +126,7 @@ class ProviderConfig {
     this.manualModels = const [],
     this.manualModelsOnly = false,
     this.freeOnly = false,
+    this.forceStream = false,
     this.apiKey = '',
   });
 
@@ -152,6 +161,7 @@ class ProviderConfig {
     List<ManualModel>? manualModels,
     bool? manualModelsOnly,
     bool? freeOnly,
+    bool? forceStream,
     String? apiKey,
   }) =>
       ProviderConfig(
@@ -168,6 +178,7 @@ class ProviderConfig {
         manualModels: manualModels ?? this.manualModels,
         manualModelsOnly: manualModelsOnly ?? this.manualModelsOnly,
         freeOnly: freeOnly ?? this.freeOnly,
+        forceStream: forceStream ?? this.forceStream,
         apiKey: apiKey ?? this.apiKey,
       );
 
@@ -185,6 +196,7 @@ class ProviderConfig {
         'manualModels': manualModels.map((m) => m.toJson()).toList(),
         'manualModelsOnly': manualModelsOnly,
         'freeOnly': freeOnly,
+        'forceStream': forceStream,
       };
 
   factory ProviderConfig.fromJson(Map<String, dynamic> json) {
@@ -214,6 +226,7 @@ class ProviderConfig {
       manualModelsOnly:
           (json['manualModelsOnly'] as bool?) ?? manual.isNotEmpty,
       freeOnly: (json['freeOnly'] ?? false) as bool,
+      forceStream: (json['forceStream'] ?? false) as bool,
     );
   }
 
