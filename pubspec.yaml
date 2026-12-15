@@ -1,7 +1,7 @@
 name: proxy_claude
 description: "LLM Proxy Hub — local LLM proxy & model manager for Windows with Cloudflare Tunnel support."
 publish_to: 'none'
-version: 4.0.4
+version: 4.1.0
 
 environment:
   sdk: ^3.13.5

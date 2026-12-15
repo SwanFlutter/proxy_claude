@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.0] - 2026-12-15
+
+### Added
+
+- **Stream-only upstream toggle for custom providers.** The Custom Provider
+  dialog gains a *"Stream-only upstream (force stream: true)"* switch
+  (`ProviderConfig.forceStream`, persisted; legacy records default off) for
+  gateways that reject non-streaming requests with e.g. *"Jarvis answers in
+  streaming mode only; set stream to true"*. When on, `UpstreamClient.sendChat`
+  turns every request into `stream: true` on **both** payloads — Chat
+  Completions (`/chat/completions`) and Responses (`/responses`) — even when
+  the client asked for a buffered JSON reply. The SSE answer is adapted
+  (Responses/Anthropic → chat chunks) and aggregated back into a single JSON
+  `chat.completion` (`aggregateChatSse`, including `tool_calls`/`usage`
+  merging) so non-streaming clients and the failover core see no difference;
+  streaming clients are piped through unchanged. An upstream that answers a
+  forced stream with plain JSON is decoded back to a completion, and an
+  in-stream error envelope becomes a JSON error body that the existing
+  failover classification handles.
+- Tests: force-stream aggregation for both Completions and Responses against
+  a mock Jarvis-style gateway (400 unless `stream: true`), `forceStream`
+  persistence/legacy-default round-trip, and the dialog toggle widget test.
+
+### Verified
+
+- `flutter test` — passing (including the new cases above).
+- `flutter build windows --release` — successful; `cloudflared.exe` bundled
+  next to `proxy_claude.exe`.
+
 ## [4.0.4] - 2026-12-13
 
 ### Fixed
