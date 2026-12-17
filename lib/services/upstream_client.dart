@@ -39,6 +39,19 @@ class UpstreamClient {
   void dispose() => _client.close();
   static const defaultTimeout = Duration(seconds: 20);
 
+  /// Tasks Bytez serves through its OpenAI-compatible `/chat/completions`.
+  static const Set<String> _bytezChatTasks = {
+    'chat',
+    'text-generation',
+    'audio-text-to-text',
+    'image-text-to-text',
+    'video-text-to-text',
+  };
+
+  /// Bytez's free plan runs open models up to 7B parameters; larger ones need
+  /// purchased credits, so they are not registered as free.
+  static const double bytezFreePlanMaxParams = 7;
+
   Map<String, String> _headers(ProviderConfig p, {bool json = false}) {
     final h = <String, String>{...p.extraHeaders};
     if (json) h['content-type'] = 'application/json';
@@ -93,20 +106,34 @@ class UpstreamClient {
     }
   }
 
-  /// Parses OpenAI-style (`data: [...]`) or Gemini-native (`models: [...]`)
-  /// listing payloads and applies the free-model filter. Pure & unit-tested.
+  /// Parses OpenAI-style (`data: [...]`), Gemini-native (`models: [...]`) or
+  /// Bytez (`output: [...]`) listing payloads and applies the free-model
+  /// filter. Pure & unit-tested.
   static List<ModelInfo> parseModels(
       ProviderConfig p, Map<String, dynamic> json) {
-    var rawList = (json['data'] as List?) ?? (json['models'] as List?);
+    var rawList = (json['data'] as List?) ??
+        (json['models'] as List?) ??
+        (json['output'] as List?);
     rawList ??= const [];
     final now = DateTime.now();
     final out = <ModelInfo>[];
     for (final item in rawList) {
       if (item is! Map<String, dynamic>) continue;
-      var id = (item['id'] ?? item['name'] ?? '').toString().trim();
+      // Bytez lists models as `{ modelId, params (billions), task, … }`.
+      final isBytez = item['modelId'] != null;
+      if (isBytez) {
+        final task = item['task']?.toString();
+        // Only the tasks Bytez serves through `/chat/completions` are routable.
+        if (task != null && !_bytezChatTasks.contains(task)) continue;
+      }
+      var id = (item['modelId'] ?? item['id'] ?? item['name'] ?? '')
+          .toString()
+          .trim();
       if (id.isEmpty) continue;
       // Gemini native listings use `models/gemini-...`.
-      id = id.replaceFirst(RegExp(r'^models/', caseSensitive: false), '');
+      if (!isBytez) {
+        id = id.replaceFirst(RegExp(r'^models/', caseSensitive: false), '');
+      }
       var displayName = (item['name'] ?? item['display_name'])?.toString();
       if (displayName != null &&
           displayName.replaceFirst(RegExp(r'^models/', caseSensitive: false), '') ==
@@ -140,6 +167,22 @@ class UpstreamClient {
         }
       }
 
+      // Bytez is credit based, not "free models": its free plan runs open
+      // models up to 7B parameters (`params` is in billions) and the catalogue
+      // marks the free-tier GPU class in `meter` (e.g. `sm-free`). Anything
+      // else needs purchased credits, so it is not registered as free.
+      final params = (item['params'] as num?)?.toDouble();
+      final meter = item['meter']?.toString().toLowerCase() ?? '';
+      final isFree = isBytez
+          ? ((params != null && params <= bytezFreePlanMaxParams) ||
+              meter.contains('free'))
+          : FreeModelFilter.isFree(
+              modelId: id,
+              promptPrice: promptPrice,
+              completionPrice: completionPrice,
+              assumeProviderFree: p.assumeAllFree,
+            );
+
       out.add(ModelInfo(
         id: id,
         providerId: p.id,
@@ -148,12 +191,7 @@ class UpstreamClient {
         promptPrice: promptPrice,
         completionPrice: completionPrice,
         contextLength: contextRaw is num ? contextRaw.toInt() : null,
-        isFree: FreeModelFilter.isFree(
-          modelId: id,
-          promptPrice: promptPrice,
-          completionPrice: completionPrice,
-          assumeProviderFree: p.assumeAllFree,
-        ),
+        isFree: isFree,
         ownedBy: item['owned_by']?.toString(),
         created: created,
         lastSeen: now,

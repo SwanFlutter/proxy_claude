@@ -105,6 +105,13 @@ const List<_CatalogEntry> _more = [
     keyUrl: 'build.nvidia.com',
   ),
   (
+    preset: ProviderPreset.bytez,
+    icon: Icons.layers_outlined,
+    description: '100k+ open models with one key — free plan runs models up to 7B',
+    tag: 'FREE CREDITS',
+    keyUrl: 'bytez.com/api',
+  ),
+  (
     preset: ProviderPreset.custom,
     icon: Icons.tune,
     description: 'Add any OpenAI-compatible base URL',

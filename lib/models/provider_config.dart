@@ -14,6 +14,7 @@ enum ProviderPreset {
   xai,
   huggingface,
   nvidia,
+  bytez,
 }
 
 enum ProviderApi {
@@ -51,6 +52,7 @@ extension ProviderPresetX on ProviderPreset {
         ProviderPreset.xai => 'xAI',
         ProviderPreset.huggingface => 'Hugging Face',
         ProviderPreset.nvidia => 'NVIDIA',
+        ProviderPreset.bytez => 'Bytez',
       };
 }
 
@@ -246,6 +248,7 @@ class ProviderConfig {
       ProviderPreset.xai => 'xai',
       ProviderPreset.huggingface => 'huggingface',
       ProviderPreset.nvidia => 'nvidia',
+      ProviderPreset.bytez => 'bytez',
       ProviderPreset.custom => null,
     };
     final endpoints = switch (preset) {
@@ -310,6 +313,16 @@ class ProviderConfig {
           assumeAllFree: true,
           extraHeaders: const <String, String>{},
         ),
+      ProviderPreset.bytez => (
+          // OpenAI-compatible chat endpoint (Bearer auth, like the OpenAI SDK
+          // examples). The catalogue is fetched from a separate absolute URL —
+          // see [modelsPath] below.
+          baseUrl: 'https://api.bytez.com/models/v2/openai/v1',
+          // Credit based, not "free models": the free plan only runs open
+          // models up to 7B, so `parseModels` decides free-ness per model.
+          assumeAllFree: false,
+          extraHeaders: const <String, String>{},
+        ),
       ProviderPreset.custom => (
           baseUrl: '',
           assumeAllFree: false,
@@ -317,12 +330,19 @@ class ProviderConfig {
         ),
     };
 
+    // Bytez has no OpenAI-style `/models`: its catalogue lives on its own
+    // endpoint and is filtered to the chat task (the only one the proxy can
+    // route). `joinUrl` keeps an absolute URL as-is.
+    final modelsPath = preset == ProviderPreset.bytez
+        ? 'https://api.bytez.com/models/v2/list/models?task=chat'
+        : '/models';
+
     return ProviderConfig(
       id: id ?? stableId ?? _newCustomId(),
       name: preset.label,
       preset: preset,
       baseUrl: endpoints.baseUrl,
-      modelsPath: '/models',
+      modelsPath: modelsPath,
       chatPath: '/chat/completions',
       extraHeaders: endpoints.extraHeaders,
       enabled: false,
