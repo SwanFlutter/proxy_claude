@@ -116,6 +116,95 @@ void main() {
     });
   });
 
+  group('Bytez auth', () {
+    test('listing retries with the bare key when Bearer is refused', () async {
+      final seen = <String>[];
+      final client = MockClient((req) async {
+        seen.add(req.headers['authorization'] ?? '');
+        if ((req.headers['authorization'] ?? '').startsWith('Bearer ')) {
+          return http.Response(
+            '<html>403 Forbidden - Your client does not have permission to '
+            'get URL /models/v2/list/models</html>',
+            403,
+            headers: {'content-type': 'text/html'},
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'error': null,
+            'output': [_item('Qwen/Qwen3-4B', params: 4.0)],
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+
+      final outcome = await UpstreamClient(client).listModels(
+        bytez.copyWith(enabled: true, apiKey: 'bytez-key'),
+      );
+
+      expect(outcome.ok, isTrue, reason: outcome.error);
+      expect(outcome.models.map((m) => m.id), ['Qwen/Qwen3-4B']);
+      expect(seen, ['Bearer bytez-key', 'bytez-key']);
+    });
+
+    test('a refusal on both schemes surfaces the error', () async {
+      final client = MockClient((req) async => http.Response('nope', 403));
+      final outcome = await UpstreamClient(client).listModels(
+        bytez.copyWith(enabled: true, apiKey: 'bytez-key'),
+      );
+
+      expect(outcome.ok, isFalse);
+      expect(outcome.statusCode, 403);
+      expect(outcome.error, contains('HTTP 403'));
+    });
+
+    test('a hand-written Authorization header is never overridden', () async {
+      final seen = <String>[];
+      final client = MockClient((req) async {
+        seen.add(req.headers['authorization'] ?? '');
+        return http.Response('nope', 403);
+      });
+
+      final outcome = await UpstreamClient(client).listModels(
+        bytez.copyWith(
+          enabled: true,
+          apiKey: 'bytez-key',
+          extraHeaders: const {'Authorization': 'raw-key'},
+        ),
+      );
+
+      expect(outcome.ok, isFalse);
+      expect(seen, ['raw-key'], reason: 'one attempt only — no Bearer retry');
+    });
+
+    test('chat is not retried: the OpenAI-compatible path takes Bearer',
+        () async {
+      final seen = <String>[];
+      final client = MockClient.streaming((req, bodyStream) async {
+        await bodyStream.bytesToString();
+        seen.add(req.headers['authorization'] ?? '');
+        return http.StreamedResponse(
+            Stream.value(utf8.encode('forbidden')), 403);
+      });
+
+      final resp = await UpstreamClient(client).sendChat(
+        bytez.copyWith(enabled: true, apiKey: 'bytez-key'),
+        'Qwen/Qwen3-4B',
+        {
+          'messages': [
+            {'role': 'user', 'content': 'hi'}
+          ],
+          'stream': false,
+        },
+      );
+
+      expect(resp.statusCode, 403);
+      expect(seen, ['Bearer bytez-key'],
+          reason: 'a chat 403 is a real refusal — failover decides what next');
+    });
+  });
+
   group('Bytez sync', () {
     test('only the free-plan models enter the routing pool', () async {
       final logs = LogService();

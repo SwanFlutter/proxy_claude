@@ -52,7 +52,8 @@ class UpstreamClient {
   /// purchased credits, so they are not registered as free.
   static const double bytezFreePlanMaxParams = 7;
 
-  Map<String, String> _headers(ProviderConfig p, {bool json = false}) {
+  Map<String, String> _headers(ProviderConfig p,
+      {bool json = false, bool rawKey = false}) {
     final h = <String, String>{...p.extraHeaders};
     if (json) h['content-type'] = 'application/json';
     h['accept'] = 'application/json';
@@ -64,13 +65,26 @@ class UpstreamClient {
         h['anthropic-version'] = '2023-06-01';
       }
     } else if (p.apiKey.isNotEmpty && !_hasHeader(h, 'authorization')) {
-      h['authorization'] = 'Bearer ${p.apiKey}';
+      h['authorization'] = rawKey ? p.apiKey : 'Bearer ${p.apiKey}';
     }
     return h;
   }
 
   bool _hasHeader(Map<String, String> headers, String name) =>
       headers.keys.any((key) => key.toLowerCase() == name);
+
+  /// True when a refused `Authorization: Bearer …` request may be retried with
+  /// the bare key — i.e. when *we* are the ones who added the Bearer header.
+  bool _canRetryRawKey(ProviderConfig p) =>
+      p.apiKey.isNotEmpty &&
+      p.apiType != ProviderApi.anthropicMessages &&
+      !_hasHeader(p.extraHeaders, 'authorization');
+
+  /// Some gateways document the bare key in `Authorization` on their own
+  /// endpoints (Bytez: `Authorization: BYTEZ_KEY`) while their OpenAI-compatible
+  /// path takes `Bearer`. A 401/403 therefore gets one retry without the
+  /// prefix instead of failing the provider outright.
+  bool _refused(int status) => status == 401 || status == 403;
 
   Future<ModelsOutcome> listModels(
     ProviderConfig p, {
@@ -82,10 +96,17 @@ class UpstreamClient {
     }
     final url = joinUrl(p.baseUrl, p.modelsPath);
     try {
-      final req = http.Request('GET', Uri.parse(url))
-        ..headers.addAll(_headers(p));
-      final resp = await (client ?? _client).send(req).timeout(timeout);
-      final text = await resp.stream.bytesToString().timeout(timeout);
+      var resp = await (client ?? _client)
+          .send(http.Request('GET', Uri.parse(url))..headers.addAll(_headers(p)))
+          .timeout(timeout);
+      var text = await resp.stream.bytesToString().timeout(timeout);
+      if (_refused(resp.statusCode) && _canRetryRawKey(p)) {
+        resp = await (client ?? _client)
+            .send(http.Request('GET', Uri.parse(url))
+              ..headers.addAll(_headers(p, rawKey: true)))
+            .timeout(timeout);
+        text = await resp.stream.bytesToString().timeout(timeout);
+      }
       if (resp.statusCode != 200) {
         return ModelsOutcome(
           models: const [],
