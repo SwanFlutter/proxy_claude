@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../models/model_info.dart';
 
 /// ── Auto model / smart routing ──────────────────────────────────────────────
@@ -637,9 +639,45 @@ class AutoChain {
   /// models that actually answer.
   static const int maxPaidCandidates = 2;
 
+  /// Rough prompt size, in tokens, of an OpenAI-style request body: every
+  /// message / system / tool-schema character counts as a quarter token.
+  /// Used to keep models whose context window cannot hold the prompt out of
+  /// the first attempts — gateways reject those with a 4xx instead of failing
+  /// over, which used to abort an `auto` request on its very first candidate.
+  static int estimateRequestTokens(Map<String, dynamic> body) {
+    var chars = 0;
+    final system = body['system'];
+    if (system is String) {
+      chars += system.length;
+    } else if (system != null) {
+      chars += jsonEncode(system).length;
+    }
+    final messages = body['messages'];
+    if (messages is List) {
+      for (final m in messages) {
+        if (m is! Map) continue;
+        final content = m['content'];
+        if (content is String) {
+          chars += content.length;
+        } else if (content != null) {
+          chars += jsonEncode(content).length;
+        }
+        final calls = m['tool_calls'];
+        if (calls != null) chars += jsonEncode(calls).length;
+      }
+    }
+    final tools = body['tools'];
+    if (tools is List && tools.isNotEmpty) chars += jsonEncode(tools).length;
+    return (chars / 4).ceil();
+  }
+
   /// [consented] marks models the user deliberately added (models of a **custom
   /// provider**): those are their own gateway and their own credit plan, so they
   /// compete normally by capability instead of being pushed behind a paid cap.
+  ///
+  /// [minContext] is the prompt size in tokens: models whose advertised
+  /// context window is smaller than that are only tried after every model that
+  /// can actually hold the prompt (last-resort bucket, never dropped).
   static List<ModelInfo> order({
     required List<ModelInfo> models,
     required ModelTier target,
@@ -647,11 +685,18 @@ class AutoChain {
     int maxPaid = maxPaidCandidates,
     Set<String>? consented,
     bool diversify = false,
+    int minContext = 0,
     DateTime? now,
   }) {
     final usable = <ModelInfo>[];
     final paid = <ModelInfo>[];
+    final tooSmall = <ModelInfo>[];
     for (final m in models) {
+      final ctx = m.contextLength;
+      if (minContext > 0 && ctx != null && ctx > 0 && ctx < minContext) {
+        tooSmall.add(m);
+        continue;
+      }
       final demote = ModelCapability.cost(m) == ModelCost.paid &&
           !(consented?.contains(m.key) ?? false);
       (demote ? paid : usable).add(m);
@@ -685,6 +730,7 @@ class AutoChain {
     }
 
     usable.sort(byLadder);
+    tooSmall.sort(byLadder);
     paid.sort((a, b) {
       final t = ModelCapability.tier(b).rank.compareTo(ModelCapability.tier(a).rank);
       if (t != 0) return t;
@@ -696,6 +742,9 @@ class AutoChain {
       // A provider catalogue with nothing free/unknown in it (pure paid
       // account) must still get a usable chain.
       ...paid.take(usable.isEmpty ? maxCandidates : maxPaid),
+      // Context too small for this prompt: only a last resort, after every
+      // model that can actually hold it has been tried.
+      ...tooSmall,
     ];
     if (out.length <= maxCandidates) return out;
     final head = out.sublist(0, maxCandidates);

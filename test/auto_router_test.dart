@@ -185,6 +185,51 @@ void main() {
       expect(strangers.where((m) => m.isKnownPaid).length,
           AutoChain.maxPaidCandidates);
     });
+
+    test('models too small for the prompt are only tried last', () {
+      final models = [
+        _m('gpt-6-max', 'coarena', ctx: 64000, manual: true),
+        _m('kimi-k3', 'coarena', ctx: 1000000, manual: true),
+        _m('tiny-free', 'openrouter', free: true, ctx: 32000),
+      ];
+      final withoutLimit =
+          AutoChain.order(models: models, target: ModelTier.strong);
+      expect(withoutLimit.first.id, 'gpt-6-max',
+          reason: 'capability alone ranks the 64k model first');
+
+      // A 100k-token prompt cannot fit a 64k or 32k context window.
+      final ordered = AutoChain.order(
+          models: models, target: ModelTier.strong, minContext: 100000);
+      expect(ordered.first.id, 'kimi-k3');
+      expect(ordered.map((m) => m.id), containsAll(['gpt-6-max', 'tiny-free']),
+          reason: 'too-small models stay as a last resort, never dropped');
+
+      // Unknown context length cannot be judged — stays eligible.
+      final unknown = _m('mystery', 'coarena', manual: true);
+      final withUnknown = AutoChain.order(
+          models: [unknown, _m('tiny-free', 'openrouter', free: true, ctx: 32000)],
+          target: ModelTier.strong,
+          minContext: 100000);
+      expect(withUnknown.first.id, 'mystery');
+      expect(withUnknown.last.id, 'tiny-free');
+    });
+
+    test('estimateRequestTokens counts messages, system and tool schemas', () {
+      final body = <String, dynamic>{
+        'messages': [
+          {'role': 'system', 'content': 'a' * 400},
+          {'role': 'user', 'content': 'b' * 400},
+        ],
+        'tools': [
+          {
+            'type': 'function',
+            'function': {'name': 'x', 'description': 'c' * 400},
+          },
+        ],
+      };
+      expect(AutoChain.estimateRequestTokens(body), greaterThan(250));
+      expect(AutoChain.estimateRequestTokens({'messages': []}), 0);
+    });
   });
 
   group('task complexity', () {
@@ -326,6 +371,28 @@ void main() {
       );
       expect(res.auto!.tierForced, isTrue);
       expect(ModelCapability.tier(res.chain.first.model), ModelTier.strong);
+    });
+
+    test('a large prompt starts on a model whose context fits it', () {
+      final models = [
+        _m('gpt-6-max', 'coarena', ctx: 64000, manual: true),
+        _m('kimi-k3', 'coarena', ctx: 1000000, manual: true),
+      ];
+      final res = buildChain(
+        models: models,
+        providers: [_p('coarena')],
+        requestedModel: 'auto',
+        smartTaskRouting: false,
+        requestBody: {
+          'messages': [
+            {'role': 'user', 'content': 'x' * 400000},
+          ],
+        },
+      );
+      expect(res.chain.first.model.id, 'kimi-k3',
+          reason: 'a 100k-token prompt cannot fit the 64k model');
+      expect(res.chain.map((c) => c.model.id), contains('gpt-6-max'),
+          reason: 'the too-small model stays as a last resort');
     });
 
     test('provider/auto stays inside that provider', () {

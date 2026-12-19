@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.2] - 2026-12-19
+
+### Fixed
+
+- **`auto` no longer cuts off large agentic requests with a client-side
+  "provider rejected this request".** A gateway 400 wrapper such as
+  `{"error":{"message":"Upstream model request failed (HTTP 400 ...)",
+  "code":"upstream_failed"}}` was classified as a non-retryable `badRequest`,
+  so `ChatProxyCore.chat` returned it straight to the client instead of trying
+  the next candidate. Generic `upstream ... failed` / `upstream_error` wording
+  is now `FailureKind.transient`, and for `auto` (or any chain with more than
+  one candidate) *every* upstream error fails over to the next model; an
+  explicit single-model 400 is still passed through untouched.
+- **Prompt-size-aware candidate order.** `AutoChain.estimateRequestTokens`
+  estimates the request size (system, messages, tool schemas) and
+  `AutoChain.order(minContext: ...)` pushes models whose context window is
+  smaller than the prompt to the end of the chain (last resort, never dropped),
+  so a 100k-token request no longer starts on a small-context model.
+- **Faster `auto` failover.** Streaming `auto` attempts are capped at 45 s each
+  with a 150 s pre-content budget; `SseStreamGuard` honours the same
+  `probeBudget`, and reasoning deltas (`reasoning`, `reasoning_content`,
+  `thinking`) now commit the probe so reasoning models are not treated as
+  stalled.
+- **Clean analyzer run.** Cleared the remaining `flutter analyze`
+  diagnostics (unused test import, wildcard parameter, `mounted` guard in the
+  settings page, legacy window-manager call) so the *Build Windows* workflow
+  no longer stops at its analyze step.
+
 ## [4.1.0] - 2026-12-15
 
 ### Added

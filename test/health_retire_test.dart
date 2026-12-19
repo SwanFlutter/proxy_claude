@@ -113,6 +113,14 @@ void main() {
           FailureKind.transient);
       expect(c(400, 'Model temporarily unavailable, try again later'),
           FailureKind.transient);
+      expect(
+          c(
+              400,
+              '{"error":{"message":"Upstream model request failed (HTTP 400, '
+              'ref: 6b8c04a6). Please try again.","type":"upstream_error",'
+              '"code":"upstream_failed"}}'),
+          FailureKind.transient,
+          reason: 'a generic gateway wrapper is not a malformed request');
     });
 
     test('an explicit account limit is account-wide, even on 429', () {

@@ -5,7 +5,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
-import 'package:proxy_claude/models/log_entry.dart';
 import 'package:proxy_claude/models/model_info.dart';
 import 'package:proxy_claude/models/provider_config.dart';
 import 'package:proxy_claude/services/chat_proxy_core.dart';

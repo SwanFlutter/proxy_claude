@@ -201,7 +201,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   Future<void> _regenerateLocalKey() async {
     final svc = ref.read(settingsServiceProvider);
     await svc.regenerateLocalKey();
-    if (!context.mounted) return;
+    if (!mounted) return;
     _localKeyCtrl.text = svc.localApiKey;
     setState(() {});
     showSnack(context, 'New API key generated.');

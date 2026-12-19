@@ -99,6 +99,16 @@ class FailureClassifier {
     caseSensitive: false,
   );
 
+  /// Generic gateway wrapper errors that hide the real reason behind a 400:
+  /// `{"error":{"message":"Upstream model request failed (HTTP 400, ref: …).
+  /// Please try again.","type":"upstream_error","code":"upstream_failed"}}`.
+  /// The channel behind the gateway could not serve this model — another
+  /// candidate can, so treat it as retryable rather than a malformed request.
+  static final RegExp _upstreamFailedWording = RegExp(
+    r'upstream (model )?request failed|upstream[_ ]?(error|failed)',
+    caseSensitive: false,
+  );
+
   /// Same wording the failover core already treats as a model-specific 400.
   static final RegExp _contextOverflow = RegExp(
     r'context (length|window)|maximum context|too (many|long) (tokens|prompt)|'
@@ -155,6 +165,7 @@ class FailureClassifier {
       if (_modelUnavailableWording.hasMatch(lower)) {
         return FailureKind.transient;
       }
+      if (_upstreamFailedWording.hasMatch(lower)) return FailureKind.transient;
       return FailureKind.badRequest;
     }
 

@@ -95,7 +95,7 @@ class _ChatPageState extends ConsumerState<ChatPage> {
         ? chat.modelId
         : models.firstOrNull?.id;
 
-    ref.listen(chatControllerProvider, (_, __) => _scrollToBottom());
+    ref.listen(chatControllerProvider, (_, _) => _scrollToBottom());
 
     return Padding(
       padding: const EdgeInsets.all(16),

@@ -65,12 +65,19 @@ class SseStreamGuard {
   SseStreamGuard(
     Stream<List<int>> source, {
     required this.idleTimeout,
+    this.probeBudget,
     this.onBreak,
     this.onErrorFrame,
   }) : _it = StreamIterator(source);
 
   /// Maximum silence between two chunks (keep-alive comments count).
   final Duration idleTimeout;
+
+  /// Optional shorter budget for [probe] alone: how long the stream may take
+  /// to produce its first content event before the candidate is given up on.
+  /// `null` keeps the default (`idleTimeout * 2`). Once content arrived the
+  /// regular [idleTimeout] governs the live stream.
+  final Duration? probeBudget;
 
   /// Called when the stream died after content had started.
   final void Function(String reason)? onBreak;
@@ -101,10 +108,20 @@ class SseStreamGuard {
     final sw = Stopwatch()..start();
     // Overall budget for the first content event — a keep-alive comment
     // every few seconds must not keep a dead stream alive forever.
-    final budget = idleTimeout * 2;
+    final budget = probeBudget ?? idleTimeout * 2;
     try {
       while (true) {
-        final has = await _next();
+        final remaining = budget - sw.elapsed;
+        if (remaining <= Duration.zero) {
+          await _close();
+          return const StreamProbe(problem: StreamProblem.stalled);
+        }
+        // Never wait longer than what is left of the budget, so a stream that
+        // only sends keep-alives is given up on in time.
+        final wait = idleTimeout <= Duration.zero || idleTimeout > remaining
+            ? remaining
+            : idleTimeout;
+        final has = await _it.moveNext().timeout(wait);
         if (!has) {
           _inspectPendingTail();
           await _close();
@@ -270,8 +287,16 @@ class SseStreamGuard {
       if (delta is Map) {
         final content = delta['content'];
         final toolCalls = delta['tool_calls'];
+        // Reasoning / thinking deltas are real streamed output too (reasoning
+        // models can think for a long time before the first `content` token);
+        // treating them as content keeps the guard from declaring a working
+        // reasoning stream "stalled" and switching models mid-thought.
+        final reasoning = delta['reasoning'] ??
+            delta['reasoning_content'] ??
+            delta['thinking'];
         if ((content is String && content.isNotEmpty) ||
-            (toolCalls is List && toolCalls.isNotEmpty)) {
+            (toolCalls is List && toolCalls.isNotEmpty) ||
+            (reasoning is String && reasoning.isNotEmpty)) {
           _committed = true;
         }
       }

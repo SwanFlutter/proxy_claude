@@ -64,6 +64,7 @@ List<FailoverCandidate> buildAutoChain({
   AutoPlan? plan,
   ProviderConfig? forcedProvider,
   int maxCandidates = 10,
+  int minContext = 0,
   Set<String>? skipKeys,
 }) {
   final allowed = <String>{for (final p in providers) p.id};
@@ -98,6 +99,7 @@ List<FailoverCandidate> buildAutoChain({
     target: target,
     maxCandidates: maxCandidates,
     consented: consented,
+    minContext: minContext,
     // Every enabled provider keeps one slot even when its models rank below
     // the cap: a dead key / exhausted quota on the first provider must never
     // leave the chain with nothing else to switch to.
@@ -361,6 +363,12 @@ ChainResult buildChain({
   final wantsAuto = lookup.isAuto;
   final unknownModel = lookup.isUnknown;
 
+  // How big the prompt is: an `auto` chain must start with models whose
+  // context window can actually hold it, not with a small free model that
+  // answers 400 to every large agentic request.
+  final promptTokens =
+      requestBody == null ? 0 : AutoChain.estimateRequestTokens(requestBody);
+
   if (wantsAuto || (unknownModel && (defaultModel == null || defaultModel.isEmpty))) {
     // Virtual model (and unknown models without a configured default):
     // rank every enabled provider's models by capability + cost.
@@ -393,6 +401,7 @@ ChainResult buildChain({
       targetTier: target,
       forcedProvider: forced,
       maxCandidates: autoMaxCandidates,
+      minContext: promptTokens,
       skipKeys: skipKeys,
     );
     return ChainResult(
@@ -427,6 +436,7 @@ ChainResult buildChain({
     targetTier: plan.targetTier,
     forcedProvider: forced,
     maxCandidates: autoMaxCandidates,
+    minContext: promptTokens,
     skipKeys: skipKeys,
   )) {
     push(c.provider, c.model);
@@ -558,6 +568,18 @@ class ChatProxyCore {
   /// Claude tab approval + mapping (what answers behind each Claude name).
   final ClaudeModelSettings Function() claudeModels;
 
+  /// How long an `auto` streaming attempt may wait for the upstream to start
+  /// answering before the next candidate is tried. A gateway that accepts the
+  /// connection and then hangs would otherwise stall the whole request for the
+  /// full [connectTimeout] (90 s) while other models are ready to answer.
+  static const Duration autoAttemptTimeout = Duration(seconds: 45);
+
+  /// Total time an `auto` request may spend *before* any content arrived
+  /// looking for a candidate that answers. Once a candidate starts streaming
+  /// this budget no longer applies. Keeps a dead pool from hanging a client
+  /// for minutes instead of returning a retryable error.
+  static const Duration autoPreContentBudget = Duration(seconds: 150);
+
   /// Provider-level warnings (account limit / bad key) are logged once per
   /// provider per 10 minutes instead of once per attempt.
   final Map<String, DateTime> _providerWarnings = {};
@@ -616,9 +638,30 @@ class ChatProxyCore {
     var lastStatus = 0;
     String? lastSnippet;
 
+    // The virtual `auto` model is a pool of independent upstreams: one of them
+    // answering 400 (context too long, tools unsupported, a dead channel, a
+    // generic gateway wrapper…) says nothing about the next one. Only an
+    // explicitly selected single model keeps the old pass-the-400-through
+    // behaviour; `auto` (and any chain with another candidate behind it)
+    // always fails over instead of surfacing a fatal client error.
+    final failoverAnyError = auto != null || chain.length > 1;
+    final attemptTimeout = auto != null && wantStream &&
+            connectTimeout > autoAttemptTimeout
+        ? autoAttemptTimeout
+        : connectTimeout;
+    final budget = Stopwatch()..start();
+
     for (var i = 0; i < chain.length; i++) {
       final cand = chain[i];
       if (blockedProviders.contains(cand.provider.id)) continue;
+      if (auto != null && budget.elapsed >= autoPreContentBudget) {
+        final line = _attemptLine(
+            i, chain.length, cand, 'pre-content budget exhausted', budget.elapsedMilliseconds);
+        attemptLines.add(line);
+        logs.warn(LogCategory.request,
+            '$line — ${autoPreContentBudget.inSeconds}s spent without an answer, stopping');
+        break;
+      }
       attempted++;
       final sw = Stopwatch()..start();
       http.StreamedResponse resp;
@@ -627,7 +670,7 @@ class ChatProxyCore {
           cand.provider,
           cand.model.id,
           body,
-          timeout: connectTimeout,
+          timeout: attemptTimeout,
         );
       } on TimeoutException {
         final line = _attemptLine(i, chain.length, cand, 'timeout', sw.elapsedMilliseconds);
@@ -656,6 +699,12 @@ class ChatProxyCore {
           final guard = SseStreamGuard(
             resp.stream,
             idleTimeout: bodyTimeout,
+            // For `auto`, do not let a gateway that opened the stream and then
+            // went silent hold the request for the full idle timeout — give
+            // up on it quickly and let the next candidate answer.
+            probeBudget: auto != null && bodyTimeout > autoAttemptTimeout
+                ? autoAttemptTimeout
+                : null,
             onErrorFrame: (text, code) {
               logs.warn(
                   LogCategory.request,
@@ -699,7 +748,7 @@ class ChatProxyCore {
                 ? ' (${UpstreamClient.snippet(probe.errorText!)})'
                 : '';
             logs.warn(LogCategory.request, '$line — failing over$detail');
-            if (!kind.retryable) {
+            if (!kind.retryable && !failoverAnyError) {
               return ChatOutcome.error(
                 probe.errorStatus ?? 502,
                 'Upstream returned $label: ${probe.errorText ?? ''}',
@@ -765,7 +814,7 @@ class ChatProxyCore {
           attemptLines.add(line);
           logs.warn(LogCategory.request,
               '$line — failing over (${UpstreamClient.snippet(errText)})');
-          if (!kind.retryable) {
+          if (!kind.retryable && !failoverAnyError) {
             return ChatOutcome.error(
               errStatus,
               'Upstream returned an error object: ${UpstreamClient.snippet(errText)}',
@@ -811,7 +860,7 @@ class ChatProxyCore {
       // the next candidate. Other 400s are malformed requests → passthrough.
       final kind = FailureClassifier.classify(status: status, body: errText);
       final retryable = kind.retryable;
-      if (!retryable) {
+      if (!retryable && !failoverAnyError) {
         logs.warn(LogCategory.request, _attemptLine(i, chain.length, cand, 'HTTP $status', ttfbMs));
         return ChatOutcome.error(
           status,

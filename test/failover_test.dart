@@ -410,6 +410,72 @@ void main() {
         expect(seenModels, ['m1', 'm2', 'm3']);
       });
 
+      test('a generic gateway 400 wrapper fails over like any refusal',
+          () async {
+        m1Status = 400;
+        m1Body = '{"error":{"message":"Upstream model request failed '
+            '(HTTP 400, ref: 6b8c04a6). Please try again.",'
+            '"type":"upstream_error","code":"upstream_failed"}}';
+        final out = await ask(makeCore(client: mockClient()), 'auto');
+
+        expect(out.statusCode, 200);
+        expect(out.modelId, 'm3');
+        expect(seenModels, ['m1', 'm2', 'm3']);
+      });
+
+      test('a plain 400 from one model never aborts an auto request',
+          () async {
+        // The same body an explicit single-model request passes through, but
+        // under `auto` it only means *this* candidate cannot serve it.
+        m1Status = 400;
+        m1Body = '{"error":{"message":"messages: field required"}}';
+        final out = await ask(makeCore(client: mockClient()), 'auto');
+
+        expect(out.statusCode, 200);
+        expect(out.modelId, 'm3');
+        expect(seenModels, ['m1', 'm2', 'm3']);
+      });
+
+      test('an in-stream 400 error frame fails over before any content',
+          () async {
+        m1Status = 200;
+        final client = MockClient.streaming((req, bodyStream) async {
+          final body = jsonDecode(await bodyStream.bytesToString())
+              as Map<String, dynamic>;
+          seenModels.add(body['model'] as String);
+          if (body['model'] == 'm1') {
+            return http.StreamedResponse(
+              Stream.value(utf8.encode(
+                  'data: {"error":{"message":"messages: field required","code":400}}\n\n')),
+              200,
+              headers: {'content-type': 'text/event-stream'},
+            );
+          }
+          if (body['model'] == 'm2') {
+            return _resp(429, body: '{"error":"rate limited"}');
+          }
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(
+                'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+                'data: [DONE]\n\n')),
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        });
+        final out = await makeCore(client: client).chat(
+          {'model': 'auto', 'stream': true},
+          connectTimeout: const Duration(seconds: 5),
+          bodyTimeout: const Duration(seconds: 5),
+        );
+
+        expect(out.statusCode, 200);
+        expect(out.modelId, 'm3');
+        expect(seenModels, ['m1', 'm2', 'm3']);
+        final text = utf8.decode(
+            (await out.stream!.toList()).expand((b) => b).toList());
+        expect(text, contains('"content":"ok"'));
+      });
+
       test('account-level errors skip the rest of that provider', () async {
         m1Status = 403;
         m1Body = '{"error":{"message":"insufficient_quota: this account is out '

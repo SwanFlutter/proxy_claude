@@ -15,6 +15,8 @@ import 'state/controllers.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // The legacy bridge is still what the rest of the app drives the window with.
+  // ignore: deprecated_member_use
   await windowManager.ensureInitialized();
 
   final supportDir = await getApplicationSupportDirectory();
